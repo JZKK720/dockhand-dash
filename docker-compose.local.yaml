@@ -1,21 +1,14 @@
-# Local stack for this machine (Windows + Docker Desktop).
+# Local full stack for this machine (Windows + Docker Desktop).
 #
-# dockhand runs from the official upstream image (fnsys/dockhand:latest on
-# Docker Hub) -- no local build, so a Windows checkout's CRLF line endings can
-# never corrupt the container entrypoint. Update to future releases with:
-#   docker compose -f docker-compose.local.yaml pull
-#   docker compose -f docker-compose.local.yaml up -d
-#
-# Postgres uses pgvector/pgvector:pg16 (a drop-in superset of postgres:16 that
-# also ships the `vector` extension) so the database is vector-ready.
-#
-# Host ports: 4131 (app -> container 3000), 5432 (Postgres).
+# Both images are pinned by immutable digest. Update by deliberately changing
+# the release tags and digests together after verifying the new manifests.
+# Host access is limited to loopback: 4131 (app), 5432 (Postgres).
 
 name: dockhand-local
 
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
     container_name: dockhand-postgres
     restart: unless-stopped
     environment:
@@ -23,7 +16,7 @@ services:
       POSTGRES_PASSWORD: changeme
       POSTGRES_DB: dockhand
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -33,22 +26,51 @@ services:
       retries: 12
       start_period: 10s
 
+  pgvector-init:
+    image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+    container_name: dockhand-pgvector-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: dockhand
+      PGPASSWORD: changeme
+      PGDATABASE: dockhand
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        psql -v ON_ERROR_STOP=1 \
+          -c "CREATE EXTENSION IF NOT EXISTS vector;" \
+          -c "SELECT 1 / (('[1,2]'::vector <-> '[1,2]'::vector) + 1);"
+    restart: "no"
+
   dockhand:
-    # Pin to the upstream published image (Docker Hub). Swap `latest` for a
-    # version tag, e.g. fnsys/dockhand:v1.0.57, to pin a specific release.
-    image: fnsys/dockhand:latest
+    image: fnsys/dockhand:v1.0.61@sha256:c6ea8aaa6e07625af5eedc4ccabd69527ae7e76e13c6afe25e38c4819cd96f80
     container_name: dockhand
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
+      pgvector-init:
+        condition: service_completed_successfully
     ports:
-      - "4131:3000"
+      - "127.0.0.1:4131:3000"
     environment:
       DATABASE_URL: postgres://dockhand:changeme@postgres:5432/dockhand
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - dockhand_data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/health/database').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 20s
 
 volumes:
   postgres_data:
