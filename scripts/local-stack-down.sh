@@ -9,9 +9,14 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-ARGS=""
-if [ "${1:-}" = "--volumes" ]; then
-	ARGS="--volumes"
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--volumes" ]; }; then
+	echo "Usage: scripts/local-stack-down.sh [--volumes]" >&2
+	echo "Unknown argument: ${1:-}" >&2
+	exit 2
 fi
 
-docker compose -f docker-compose.local.yaml down $ARGS
+if [ "${1:-}" = "--volumes" ]; then
+	docker compose -f docker-compose.local.yaml down --volumes
+else
+	docker compose -f docker-compose.local.yaml down
+fi

@@ -3,8 +3,7 @@
 #
 # Usage: scripts/local-stack-up.sh [--pull]
 #
-# --pull first refreshes the upstream image (fnsys/dockhand:latest) so a plain
-# invocation is fast and offline-friendly, while --pull picks up new releases.
+# --pull first refreshes the digest-pinned images.
 
 set -euo pipefail
 
@@ -12,33 +11,37 @@ cd "$(dirname "$0")/.."
 
 COMPOSE_FILE="docker-compose.local.yaml"
 
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--pull" ]; }; then
+	echo "Usage: scripts/local-stack-up.sh [--pull]" >&2
+	echo "Unknown argument: ${1:-}" >&2
+	exit 2
+fi
+
+command -v docker >/dev/null 2>&1 || {
+	echo "!! Docker is required." >&2
+	exit 1
+}
+
+docker compose version >/dev/null 2>&1 || {
+	echo "!! Docker Compose is required." >&2
+	exit 1
+}
+
+docker compose -f "$COMPOSE_FILE" config -q
+
 if [ "${1:-}" = "--pull" ]; then
-	echo "==> Pulling the latest upstream image"
+	echo "==> Pulling pinned images"
 	docker compose -f "$COMPOSE_FILE" pull
 fi
 
 echo "==> Starting Postgres (pgvector) and Dockhand"
-docker compose -f "$COMPOSE_FILE" up -d
+if ! docker compose -f "$COMPOSE_FILE" up -d --wait --wait-timeout 180; then
+	echo "!! The stack did not become healthy. Recent status and logs:" >&2
+	docker compose -f "$COMPOSE_FILE" ps -a >&2 || true
+	docker compose -f "$COMPOSE_FILE" logs --tail 100 >&2 || true
+	exit 1
+fi
 
-echo "==> Waiting for Postgres to accept connections"
-for _ in $(seq 1 60); do
-	if docker exec dockhand-postgres pg_isready -U dockhand -d dockhand >/dev/null 2>&1; then
-		echo "==> Postgres is ready"
-		break
-	fi
-	sleep 2
-done
+bash scripts/local-stack-e2e.sh
 
-echo "==> Waiting for the app to answer its health check"
-for _ in $(seq 1 60); do
-	if curl -fs http://localhost:4131/api/health/database >/dev/null 2>&1; then
-		echo "==> Dockhand is up: http://localhost:4131"
-		echo "==> Database health: http://localhost:4131/api/health/database"
-		exit 0
-	fi
-	sleep 2
-done
-
-echo "!! The app did not become healthy. Recent logs:" >&2
-docker compose -f "$COMPOSE_FILE" logs --tail 50 >&2
-exit 1
+echo "==> Dockhand is up: http://127.0.0.1:4131"
