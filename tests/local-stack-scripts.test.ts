@@ -8,6 +8,7 @@ describe('local stack scripts', () => {
 
 		expect(source).toContain('pg_extension');
 		expect(source).toContain('::vector <->');
+		expect(source).toContain('[ "$distance" = "0" ]');
 		expect(source).toContain('/api/health/database');
 		expect(source).toContain('docker info --format');
 		expect(source).toContain('pendingMigrations');

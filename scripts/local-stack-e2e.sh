@@ -52,9 +52,8 @@ distance="$(
 		psql -U dockhand -d dockhand -Atqc \
 		"SELECT '[1,2]'::vector <-> '[1,2]'::vector;"
 )"
-case "$distance" in
-	''|*[!0-9.eE+-]*) fail "pgvector returned an invalid distance: $distance" ;;
-esac
+[ "$distance" = "0" ] \
+	|| fail "pgvector returned distance $distance for identical vectors instead of 0."
 
 docker compose -f "$COMPOSE_FILE" exec -T dockhand node -e \
 	"(async () => { \
