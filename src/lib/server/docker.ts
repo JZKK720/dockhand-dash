@@ -5,6 +5,8 @@
  * No external dependencies like dockerode - uses Node.js fetch.
  */
 
+import { getOwnContainerId } from './host-path';
+import { targetsOwnContainer } from './own-container-core';
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,10 +19,13 @@ import { createHash } from 'node:crypto';
 import { pumpWebStreamToWritable } from './stream-pump';
 import { toWebReadableStream } from './node-readable-stream';
 import { buildImagePruneFilters, pruneAllUnused, holderFailureWarning, type ImagePruneResult } from './image-prune-core';
+import { buildBuildPruneQuery, type BuildCachePruneOptions } from './build-cache-prune-core';
+import { containerImageNamer, containersPerImage } from './image-usage-core';
 import { demuxDockerStream } from './docker-demux-core';
 import { isExpectedConnectionError, isQuietDockerFailure, transportTimeoutError } from './docker-probe-core';
 import {
 	computeRequestTimeoutMs,
+	edgeRequestTimeoutMs,
 	isPrunePath,
 	isStopPath,
 	stopTimeoutMs
@@ -29,7 +34,7 @@ import { helperWaitDeadline, helperExitFromState, helperFailureDetail, needsDaem
 import { cancelReaderOnAbort } from './reader-abort-core';
 import { configuredMacAddress, endpointForRecreate } from './endpoint-mac-core';
 import { rescopeForPrimarySwitch } from './primary-network-switch-core';
-import { mapContainerNetworks } from '$lib/utils/network-identity';
+import { mapContainerNetworks, recreateEndpointAliases } from '$lib/utils/network-identity';
 import type { Environment } from './db';
 import { getSetting } from './db';
 import { releaseAgeAdvisory } from './release-age-advisory';
@@ -39,7 +44,7 @@ export { isDigestBasedImage };
 import { getMinimumReleaseAgeConfig, imageReleaseAgeRemainingMs, imageReleaseAgeStatus, type ImageCreationMetadata } from './minimum-release-age';
 import { manualPullAgeWarning, verifiedImagePullPlan } from './minimum-release-age-core';
 import { getAdditionalVolumeBinds, dedupeVolumesForRecreate } from './mount-dedupe';
-import { resolveNanoCpusConflict, resolvePodmanUsernsMode } from './hostconfig-recreate';
+import { resolveNanoCpusConflict, applyPodmanUsernsMode, stripDefaultMemorySwappiness } from './hostconfig-recreate';
 import { isUnknownNetworkKeyError, retryEndpointKey } from './podman-network-key';
 import { expectedEvents, EXPECTED_EVENT_TTL_MS } from './expected-events-core';
 import { decideRespawnOutcome, isExactNameMatch, isSystemdManagedUnit } from './systemd-recreate-core';
@@ -47,7 +52,8 @@ import { decideRespawnOutcome, isExactNameMatch, isSystemdManagedUnit } from './
 import { parseImageReference } from './registry/image-ref';
 import { fetchImageCreatedAt, imagePlatform } from './registry/image-age';
 export { parseImageReference } from './registry/image-ref';
-import { rebaseEnvOntoImage, rebaseLabelsOntoImage, rebaseCommand, describeEnvRebase, describeLabelRebase, composeImageLabelForRecreate, composeImageLabelForm, COMPOSE_IMAGE_LABEL, type ImageEnvLabels } from './container-env-merge';
+import { HELPER_CONTAINER_LABELS } from './container-labels';
+import { rebaseEnvOntoImage, rebaseLabelsOntoImage, rebaseCommand, rebaseHealthcheck, describeEnvRebase, describeLabelRebase, composeImageLabelForRecreate, composeImageLabelForm, COMPOSE_IMAGE_LABEL, type ImageEnvLabels } from './container-env-merge';
 import { encodeRegistryAuth, isSafeRegistryHost } from './registry-auth';
 import { registryAuthHeader } from './registry/auth-header';
 import { forgetRegistryAuth } from './registry/auth-cache';
@@ -63,7 +69,7 @@ import {
 } from './registry/manifest-digest';
 import { classifyManifest, type ArtifactKind } from './semver/manifest-artifact';
 import { isSystemContainer, classifyEmptyDigestImage, indexChildDigests, multiArchVerdict, runningPlatformChildDigest, readWithRetry, cachedIndexReader, type MultiArchVerdict, type RunningDigestResult } from './scheduler/tasks/update-utils';
-import { deepDiff } from '../utils/diff.js';
+import { deepDiff, maskInspectSecretsForDiff } from '../utils/diff.js';
 import { getInstanceId } from './backups/identity';
 import { isOwnedBackupHelper } from './backups/reap-core';
 
@@ -629,7 +635,7 @@ function edgeResponseToResponse(edgeResponse: EdgeResponse): Response {
 		body = Uint8Array.from(atob(body), c => c.charCodeAt(0));
 	}
 
-	return new Response(body as BodyInit, {
+	return new Response(NULL_BODY_STATUSES.has(edgeResponse.statusCode) ? null : (body as BodyInit), {
 		status: edgeResponse.statusCode,
 		headers: edgeResponse.headers
 	});
@@ -832,13 +838,14 @@ function logDockerFetchFailure(
 	msg: string,
 	error: unknown
 ) {
-	// A probe that cannot reach an offline host says nothing a reader needs: the
-	// environment already shows as offline, and the attempt repeats every cycle. It stays
-	// in the log on stdout rather than as an error, so a log collector filtering on stderr
-	// is not flooded. A probe failing for any OTHER reason - a bad token, an expired
-	// certificate - is still an error, because that one needs acting on.
+	// A request that cannot reach an offline host says nothing a reader needs: the
+	// collector already reported the offline transition once, and the attempt repeats
+	// every cycle. It stays in the log on stdout rather than as an error, so a log
+	// collector filtering on stderr is not flooded. A request failing for any OTHER
+	// reason - a bad token, an expired certificate, a refusal - is still an error,
+	// because that one needs acting on.
 	if (isQuietDockerFailure(path, error)) {
-		console.debug(`[Docker] ${targetLabel}: ${method} ${path} probe failed after ${elapsed}ms (host offline/unreachable): ${msg}`);
+		console.debug(`[Docker] ${targetLabel}: ${method} ${path} failed after ${elapsed}ms (host offline/unreachable): ${msg}`);
 	} else {
 		console.error(`[Docker] ${targetLabel}: ${method} ${path} failed after ${elapsed}ms: ${msg}`);
 	}
@@ -1098,6 +1105,8 @@ export interface ContainerInfo {
 	mounts: Array<{ type: string; name: string; source: string; destination: string; mode: string; rw: boolean }>;
 	labels: { [key: string]: string };
 	command: string;
+	/** The container Dockhand itself runs in. */
+	ownContainer?: boolean;
 }
 
 export interface ImageInfo {
@@ -1109,12 +1118,14 @@ export interface ImageInfo {
 }
 
 // Container operations
-export async function listContainers(all = true, envId?: number | null): Promise<ContainerInfo[]> {
-	const containers = await dockerJsonRequest<any[]>(
+/** `raw`: an already requested `/containers/json?all=<all>`, to list once for several callers. */
+export async function listContainers(all = true, envId?: number | null, raw?: Promise<any[]>): Promise<ContainerInfo[]> {
+	const containers = await (raw ?? dockerJsonRequest<any[]>(
 		`/containers/json?all=${all}`,
 		{},
 		envId
-	);
+	));
+	const ownId = getOwnContainerId();
 
 	// Fetch restart counts only for restarting containers
 	const restartCounts = new Map<string, number>();
@@ -1164,6 +1175,12 @@ export async function listContainers(all = true, envId?: number | null): Promise
 		}
 	}
 
+	const imageName = await containerImageNamer(
+		containers,
+		(c) => trackedImageReference(c.Image, c.Labels),
+		() => dockerJsonRequest<any[]>('/images/json?manifests=1', {}, envId)
+	);
+
 	return containers.map((container) => {
 		// Extract network info with IP addresses
 		const networks: { [networkName: string]: { ipAddress: string } } = {};
@@ -1212,7 +1229,7 @@ export async function listContainers(all = true, envId?: number | null): Promise
 		return {
 			id: container.Id,
 			name: container.Names[0]?.replace(/^\//, '') || 'unnamed',
-			image: trackedImageReference(container.Image, container.Labels),
+			image: imageName(container),
 			imageId: container.ImageID || '',
 			state: container.State,
 			status: container.Status,
@@ -1225,13 +1242,15 @@ export async function listContainers(all = true, envId?: number | null): Promise
 			mounts,
 			labels: container.Labels || {},
 			command: container.Command || '',
-			systemContainer: isSystemContainer(container.Image || '')
+			systemContainer: isSystemContainer(container.Image || ''),
+			ownContainer: targetsOwnContainer(container.Id, { id: ownId })
 		};
 	});
 }
 
-export async function getContainerStats(id: string, envId?: number | null) {
-	return dockerJsonRequest(`/containers/${id}/stats?stream=false`, {}, envId);
+/** `oneShot` skips the daemon's 1s CPU pre-sample; precpu_stats then comes back empty (API 1.41+, older daemons ignore it). */
+export async function getContainerStats(id: string, envId?: number | null, oneShot = false) {
+	return dockerJsonRequest(`/containers/${id}/stats?stream=false${oneShot ? '&one-shot=true' : ''}`, {}, envId);
 }
 
 export async function startContainer(id: string, envId?: number | null) {
@@ -1286,9 +1305,15 @@ function stopTimeoutEnvSecs(): number | null {
  * path as `?t=`, put there by stopContainer, so no second inspect is needed.
  */
 function edgeTimeoutMs(path: string, streaming: boolean): number {
-	if (streaming || path === '/_hawser/compose' || isPrunePath(path)) return 300000;
-	if (isStopPath(path)) return stopTimeoutMs(stopTimeoutFromPath(path), stopTimeoutEnvSecs());
-	return 30000;
+	return edgeRequestTimeoutMs(
+		{
+			path,
+			composeTimeoutSecs: parseInt(process.env.COMPOSE_TIMEOUT || '900'),
+			stopTimeoutSecs: stopTimeoutFromPath(path),
+			stopEnvSecs: stopTimeoutEnvSecs()
+		},
+		streaming
+	);
 }
 
 export async function stopContainer(
@@ -2399,6 +2424,7 @@ export async function recreateContainerFromInspect(
 				Labels: (oldInspect as any)?.Config?.Labels,
 				Cmd: (oldInspect as any)?.Config?.Cmd ?? null,
 				Entrypoint: (oldInspect as any)?.Config?.Entrypoint ?? null,
+				Healthcheck: (oldInspect as any)?.Config?.Healthcheck ?? null,
 			};
 		}
 		const newImg = await inspectImage(verifiedImageId ?? newImage, envId);
@@ -2420,6 +2446,14 @@ export async function recreateContainerFromInspect(
 		createConfig.Entrypoint = entR.value;
 		if (cmdR.adopted) log?.(`Cmd — adopted from new image: ${JSON.stringify(cmdR.value)} (was ${JSON.stringify(config.Cmd)})`);
 		if (entR.adopted) log?.(`Entrypoint — adopted from new image: ${JSON.stringify(entR.value)} (was ${JSON.stringify(config.Entrypoint)})`);
+
+		// 4c. Rebase Healthcheck the same way: a container without a compose `healthcheck:`
+		// carries the OLD image's baked HEALTHCHECK, so a verbatim recreate keeps probing the
+		// old image's command on the new image's filesystem - a moved probe target then reports
+		// a working container as unhealthy. oldImg?.Healthcheck == null -> keep verbatim.
+		const healthR = rebaseHealthcheck(config.Healthcheck, oldImg?.Healthcheck, (newImg as any)?.Config?.Healthcheck);
+		createConfig.Healthcheck = healthR.value;
+		if (healthR.adopted) log?.(`Healthcheck - adopted from new image: ${JSON.stringify(healthR.value)} (was ${JSON.stringify(config.Healthcheck)})`);
 
 		const envSummary = describeEnvRebase(config.Env || [], oldEnv, newEnv);
 		const labelSummary = describeLabelRebase(config.Labels || {}, oldLabels, newLabels);
@@ -2467,11 +2501,7 @@ export async function recreateContainerFromInspect(
 	}
 
 	// Strip default MemorySwappiness — Podman + cgroupv2 rejects it.
-	// Docker returns -1, Podman returns 0 when unset.
-	const swappiness = createConfig.HostConfig?.MemorySwappiness;
-	if (swappiness == null || swappiness === -1 || swappiness === 0) {
-		delete createConfig.HostConfig.MemorySwappiness;
-	}
+	stripDefaultMemorySwappiness(createConfig.HostConfig);
 
 	// NanoCpus and CpuPeriod/CpuQuota are two ways to express the same CPU limit and are
 	// mutually exclusive at create time. Podman's inspect reports BOTH, so passing the whole
@@ -2483,16 +2513,7 @@ export async function recreateContainerFromInspect(
 	// Podman lowers `--userns keep-id` to UsernsMode:"private" in inspect, which create then
 	// rejects without inline mappings (#1409). Restore the original intent from the annotation
 	// so keep-id survives the recreate; Docker (UsernsMode != "private") is untouched.
-	const usernsFix = resolvePodmanUsernsMode(createConfig.HostConfig?.UsernsMode, config.Annotations);
-	if (usernsFix && createConfig.HostConfig) {
-		if ('mode' in usernsFix) {
-			createConfig.HostConfig.UsernsMode = usernsFix.mode;
-			log?.(`Restored UsernsMode "${usernsFix.mode}" from Podman annotation (was "private")`);
-		} else {
-			delete createConfig.HostConfig.UsernsMode;
-			log?.('Dropped UsernsMode "private" — Podman rejects it without inline UID/GID mappings');
-		}
-	}
+	applyPodmanUsernsMode(createConfig.HostConfig, config.Annotations, log);
 
 	// container:<name> mode shares the network namespace — Docker rejects
 	// networking-related fields on the dependent container since they're
@@ -2553,6 +2574,13 @@ export async function recreateContainerFromInspect(
 		};
 	}
 
+	// The compose service alias is restored on the primary network, as the single update
+	// does: once missing, it would otherwise be carried forward by every later update and the
+	// stack's service-name DNS stays broken. The other networks pass through as-is.
+	const attachedNetworkNames = Object.keys(networks);
+	const recreateEndpoint = (netName: string, endpoint: any) =>
+		endpointForRecreate(recreateEndpointAliases(netName, { ...endpoint }, networkMode, attachedNetworkNames, config.Labels));
+
 	// Docker can only connect to one network at creation. Pass the first network
 	// from the old container's settings to avoid getting a random bridge IP.
 	// Skip for shared network modes — EndpointsConfig conflicts with container:/host/none modes.
@@ -2561,7 +2589,7 @@ export async function recreateContainerFromInspect(
 		// from the IP, the replacement gets a new address and the carried MAC then
 		// collides with whoever inherits the old one (#1618). Only a configured MAC, or one
 		// derived from an IP the endpoint pins, survives; otherwise Docker derives a fresh one.
-		const endpointConfig = endpointForRecreate({ ...initialNetworkConfig });
+		const endpointConfig = recreateEndpoint(initialNetworkName, initialNetworkConfig);
 		createConfig.NetworkingConfig = {
 			EndpointsConfig: {
 				[initialNetworkName]: endpointConfig
@@ -2601,7 +2629,7 @@ export async function recreateContainerFromInspect(
 			if (nc.NetworkID) {
 				try {
 					// Same rule as the creation endpoint above.
-					const settings = endpointForRecreate({ ...nc });
+					const settings = recreateEndpoint(netName, nc);
 					await connectContainerToNetworkRaw(nc.NetworkID, newContainerId, settings, envId);
 				} catch (netError: any) {
 					log?.(`Warning: Failed to connect to network "${netName}": ${netError.message}`);
@@ -2627,7 +2655,7 @@ export async function recreateContainerFromInspect(
 	// 8. Log config diff between old and new container
 	try {
 		const newInspect = await inspectContainer(newContainerId, envId);
-		const diffs = deepDiff(inspectData, newInspect);
+		const diffs = deepDiff(maskInspectSecretsForDiff(inspectData), maskInspectSecretsForDiff(newInspect));
 		if (diffs.length === 0) {
 			log?.(`[${name}] Config diff: no differences (all settings preserved)`);
 		} else {
@@ -2731,18 +2759,11 @@ export async function createContainerFromMetadata(
 	delete createConfig.MacAddress;
 
 	// Strip default MemorySwappiness (Podman + cgroupv2 rejects it)
-	const swappiness = createConfig.HostConfig?.MemorySwappiness;
-	if (swappiness == null || swappiness === -1 || swappiness === 0) {
-		delete createConfig.HostConfig.MemorySwappiness;
-	}
+	stripDefaultMemorySwappiness(createConfig.HostConfig);
 
 	// Podman keep-id -> UsernsMode:"private" in inspect, rejected on create (#1409).
 	// Restore the intent from the annotation; Docker (UsernsMode != "private") untouched.
-	const usernsFix = resolvePodmanUsernsMode(createConfig.HostConfig?.UsernsMode, config.Annotations);
-	if (usernsFix && createConfig.HostConfig) {
-		if ('mode' in usernsFix) createConfig.HostConfig.UsernsMode = usernsFix.mode;
-		else delete createConfig.HostConfig.UsernsMode;
-	}
+	applyPodmanUsernsMode(createConfig.HostConfig, config.Annotations);
 
 	// container:<name> mode: clean up conflicting network fields
 	if (networkMode.startsWith('container:')) {
@@ -3220,22 +3241,17 @@ export async function updateContainer(id: string, options: Partial<CreateContain
 }
 
 // Image operations
-export async function listImages(envId?: number | null): Promise<ImageInfo[]> {
+/** `rawContainers`: an already requested `/containers/json?all=true`, to list once for several callers. */
+export async function listImages(envId?: number | null, rawContainers?: Promise<any[]>): Promise<ImageInfo[]> {
 	// Fetch images and containers in parallel
 	const [images, containers] = await Promise.all([
 		dockerJsonRequest<any[]>('/images/json', {}, envId),
-		dockerJsonRequest<any[]>('/containers/json?all=true', {}, envId).catch(() => [] as any[])
+		(rawContainers ?? dockerJsonRequest<any[]>('/containers/json?all=true', {}, envId)).catch(() => [] as any[])
 	]);
 
 	// Build a map of imageId -> container count
 	// Docker may return -1 for Containers field on some hosts, so we compute it ourselves
-	const imageContainerCount = new Map<string, number>();
-	for (const container of containers) {
-		const imageId = container.ImageID || container.Image;
-		if (imageId) {
-			imageContainerCount.set(imageId, (imageContainerCount.get(imageId) || 0) + 1);
-		}
-	}
+	const imageContainerCount = await containersPerImage(images, containers, () => dockerJsonRequest<any[]>('/images/json?manifests=1', {}, envId), false);
 
 	return images.map((image) => ({
 		id: image.Id,
@@ -3337,9 +3353,13 @@ export async function getImageReleaseAgeWarning(imageName: string, envId?: numbe
 	}
 }
 
-/** Scheduled pulls enforce the cooldown; explicit pulls only report an advisory. */
-export async function pullImage(imageName: string, onProgress?: (data: any) => void, envId?: number | null, enforceReleaseAge = false): Promise<{ imageId: string; digest: string; reference: string } | undefined> {
-	if (!enforceReleaseAge) {
+/**
+ * releaseAge: 'enforce' refuses an image still inside the minimum image age (automatic updates),
+ * 'advise' pulls anyway with a warning (user-requested pulls), 'skip' waives the age but still
+ * pulls the verified digest (a container labelled dockhand.skip.cooldown=true).
+ */
+export async function pullImage(imageName: string, onProgress?: (data: any) => void, envId?: number | null, releaseAge: 'enforce' | 'advise' | 'skip' = 'advise'): Promise<{ imageId: string; digest: string; reference: string } | undefined> {
+	if (releaseAge === 'advise') {
 		const warning = await getImageReleaseAgeWarning(imageName, envId);
 		if (warning) {
 			console.warn(`[Pull] ${warning}`);
@@ -3349,8 +3369,12 @@ export async function pullImage(imageName: string, onProgress?: (data: any) => v
 		return undefined;
 	}
 
-	const digest = await verifyImageReleaseAge(imageName, envId);
+	const digest = releaseAge === 'skip'
+		? await getRegistryManifestDigest(imageName, envId)
+		: await verifyImageReleaseAge(imageName, envId);
 	if (!digest) {
+		// Without a registry digest a skipped cooldown still updates, by tag.
+		if (releaseAge === 'skip') console.warn(`[Pull] Registry digest for ${imageName} unavailable; pulling by tag`);
 		await pullImageFromRegistry(imageName, onProgress, envId);
 		return undefined;
 	}
@@ -4629,10 +4653,11 @@ export interface NetworkInfo {
 	containers: { [key: string]: { name: string; ipv4Address: string } };
 }
 
-export async function listNetworks(envId?: number | null): Promise<NetworkInfo[]> {
+/** `rawContainers`: an already requested `/containers/json?all=true`, to list once for several callers. */
+export async function listNetworks(envId?: number | null, rawContainers?: Promise<any[]>): Promise<NetworkInfo[]> {
 	const [networks, containers] = await Promise.all([
 		dockerJsonRequest<any[]>('/networks', {}, envId),
-		dockerJsonRequest<any[]>('/containers/json?all=true', {}, envId)
+		rawContainers ?? dockerJsonRequest<any[]>('/containers/json?all=true', {}, envId)
 	]);
 
 	// Build map of networkId -> container info from container network settings
@@ -4997,6 +5022,7 @@ export async function pruneContainers(envId?: number | null) {
 function pruneAllUnusedImages(envId?: number | null): Promise<ImagePruneResult> {
 	return pruneAllUnused({
 		listImages: (filters) => dockerJsonRequest(filters ? `/images/json?filters=${filters}` : '/images/json', {}, envId),
+		listImagesWithManifests: () => dockerJsonRequest('/images/json?manifests=1', {}, envId),
 		listContainers: () => dockerJsonRequest('/containers/json?all=true', {}, envId),
 		prune: () => dockerJsonRequest<ImagePruneResult>(`/images/prune?filters=${buildImagePruneFilters(false)}`, { method: 'POST' }, envId),
 		remove: (ref) => dockerJsonRequest(`/images/${encodeURIComponent(ref)}`, { method: 'DELETE' }, envId),
@@ -5105,6 +5131,27 @@ export async function pruneVolumes(
 
 export async function pruneNetworks(envId?: number | null) {
 	return dockerJsonRequest('/networks/prune', { method: 'POST' }, envId);
+}
+
+/** Result of `POST /build/prune` (Docker's BuildPruneResponse). */
+export interface BuildCachePruneResult {
+	CachesDeleted?: string[] | null;
+	SpaceReclaimed?: number;
+}
+
+export async function pruneBuildCache(
+	opts: BuildCachePruneOptions,
+	envId?: number | null
+): Promise<BuildCachePruneResult> {
+	// The disk-keep field name depends on the daemon's API version (reserved-space from
+	// 1.48, keep-storage below) - build-cache-prune-core picks it from the negotiated version.
+	const apiVersion = await getNegotiatedApiVersion(envId);
+	const qs = buildBuildPruneQuery(opts, apiVersion);
+	return dockerJsonRequest<BuildCachePruneResult>(
+		`/build/prune${qs ? `?${qs}` : ''}`,
+		{ method: 'POST' },
+		envId
+	);
 }
 
 export async function pruneAll(envId?: number | null) {
@@ -5331,6 +5378,8 @@ export async function runContainer(options: {
 		Image: options.image,
 		Cmd: options.cmd,
 		Env: options.env || [],
+		// A helper like runContainerWithStreaming's (scanner version checks): silent, hidden.
+		Labels: { ...HELPER_CONTAINER_LABELS },
 		Tty: false,
 		HostConfig: {
 			Binds: options.binds || [],
@@ -5469,9 +5518,9 @@ export async function runContainerWithStreaming(options: {
 		Env: options.env || [],
 		// Every helper spawned here (backup/restore/probe, image scanner) is ephemeral and exits
 		// on purpose, so it must NOT fire a "Container died/exited" notification like a user's
-		// container would. dockhand.notify=false makes the event handler skip it
-		// (isNotifyDisabledByLabel). Caller labels win if they set notify explicitly.
-		Labels: { 'dockhand.notify': 'false', ...(options.labels || {}) },
+		// container would, and it is hidden from container lists (HELPER_CONTAINER_LABELS).
+		// Caller labels win if they set either explicitly.
+		Labels: { ...HELPER_CONTAINER_LABELS, ...(options.labels || {}) },
 		Tty: false,
 		HostConfig: {
 			Binds: options.binds || [],

@@ -25,11 +25,14 @@ const _log = console.log;
 const _error = console.error;
 const _warn = console.warn;
 const _info = console.info;
+const _debug = console.debug;
 const ts = () => new Date().toISOString();
 console.log = (...args) => _log(ts(), 'INFO ', ...args);
 console.info = (...args) => _info(ts(), 'INFO ', ...args);
 console.warn = (...args) => _warn(ts(), 'WARN ', ...args);
 console.error = (...args) => _error(ts(), 'ERROR', ...args);
+const debugLogging = (process.env.LOG_LEVEL || '').trim().toLowerCase() === 'debug';
+console.debug = debugLogging ? (...args) => _debug(ts(), 'DEBUG', ...args) : () => {};
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -45,13 +48,18 @@ let hstsHeader = null;
 
 // Framing/sniffing protection on EVERY response, including static files that
 // adapter-node's sirv serves before the SvelteKit hook runs (so the hook's own
-// headers never reach them). X-Frame-Options and nosniff are safe to set here and
-// are overwritten with the same value by the hook on page/API responses; CSP
-// frame-ancestors is left to the hook so a route's own CSP (e.g. the icon proxy's
-// sandbox) is not clobbered.
+// headers never reach them). X-Frame-Options and nosniff are overwritten with the same
+// value by the hook on page/API responses; CSP frame-ancestors is left to the hook so a
+// route's own CSP (e.g. the icon proxy's sandbox) is not clobbered. Framing is on by
+// default; DISABLE_FRAME_PROTECTION opts out (for embedding in a trusted parent page).
+// Inline mirror of frame-protection-core.ts frameProtectionEnabled (server.js has no $lib).
+const frameProtectionOn = !(process.env.DISABLE_FRAME_PROTECTION === 'true' || process.env.DISABLE_FRAME_PROTECTION === '1');
 function setFramingHeaders(res) {
-	if (!res.getHeader('X-Frame-Options')) res.setHeader('X-Frame-Options', 'DENY');
+	if (frameProtectionOn && !res.getHeader('X-Frame-Options')) res.setHeader('X-Frame-Options', 'DENY');
 	if (!res.getHeader('X-Content-Type-Options')) res.setHeader('X-Content-Type-Options', 'nosniff');
+	// Mirror the hook: do not leak internal paths via Referer, and deny unused device APIs.
+	if (!res.getHeader('Referrer-Policy')) res.setHeader('Referrer-Policy', 'no-referrer');
+	if (!res.getHeader('Permissions-Policy')) res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 }
 
 let server;
@@ -469,7 +477,12 @@ async function handleTerminalConnection(ws, url, connId) {
 	const shell = url.searchParams.get('shell') || '/bin/sh';
 	const user = url.searchParams.get('user') || 'root';
 	const envIdParam = url.searchParams.get('envId');
-	const envId = envIdParam ? parseInt(envIdParam, 10) : undefined;
+	// Mirror of parseTerminalEnvId in src/lib/server/terminal-envid-core.ts (server.js
+	// runs against ./build and cannot import the TS); keep the two in sync. An
+	// environment id is a positive integer; anything else resolves to undefined, the
+	// one canonical "no environment" value the auth gate and the router both use.
+	const parsedEnvId = envIdParam ? parseInt(envIdParam, 10) : undefined;
+	const envId = Number.isInteger(parsedEnvId) && parsedEnvId > 0 ? parsedEnvId : undefined;
 
 	if (!containerId) {
 		ws.send(JSON.stringify({ type: 'error', message: 'No container ID' }));
@@ -513,6 +526,21 @@ async function handleTerminalConnection(ws, url, connId) {
 			}
 		} catch (err) {
 			console.error('[WS] exec permission check failed:', err);
+			ws.close(1011, 'internal error');
+			return;
+		}
+	}
+
+	// Dockhand's own container holds its database and keys: administrators only.
+	if (typeof globalThis.__refusesOwnContainerForUser === 'function') {
+		try {
+			if (await globalThis.__refusesOwnContainerForUser(ws.__auth, decodeURIComponent(containerId), envId)) {
+				ws.send(JSON.stringify({ type: 'error', message: 'Only an administrator can open a terminal in the Dockhand container' }));
+				ws.close(1008, 'own container');
+				return;
+			}
+		} catch (err) {
+			console.error('[WS] own-container check failed:', err);
 			ws.close(1011, 'internal error');
 			return;
 		}

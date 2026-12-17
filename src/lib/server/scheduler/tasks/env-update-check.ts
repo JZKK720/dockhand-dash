@@ -41,12 +41,12 @@ import {
 	getRegistryTagCreatedAt,
 } from '../../docker';
 import { withPullRetry, withCheckRetry, createRegistryThrottle } from '../../pull-retry';
-import type { ImageEnvLabels } from '../../container-env-merge';
+import { oldImageConfigFromInspect, type ImageEnvLabels } from '../../container-env-merge';
 import { sendEventNotification } from '../../notifications';
 import { getScannerSettings, scanImage, type VulnerabilitySeverity } from '../../scanner';
 import { parseImageNameAndTag, combineScanSummaries, isSystemContainer, isPodmanInfraContainer } from './update-utils';
 import { resolveBlockDecision } from './block-decision';
-import { isUpdateDisabledByLabel, isHiddenByLabel, getVersionPatternOverride, getVersionPatternRejection, digestUpdateVisible, pinnedDigestReportVisible, isCooldownSkippedByLabel, isDigestWatchDisabledByLabel } from '../../container-labels';
+import { isUpdateDisabledByLabel, isHiddenByLabel, getVersionPatternOverride, getVersionPatternRejection, getInstalledImageVersion, digestUpdateVisible, pinnedDigestReportVisible, isCooldownSkippedByLabel, isDigestWatchDisabledByLabel } from '../../container-labels';
 import { tagFilterFromLabels } from '$lib/server/semver/tag-filter-labels';
 import { tagTransformFromLabels } from '$lib/server/semver/tag-transform';
 import { recreateContainer } from './container-update';
@@ -61,6 +61,7 @@ interface UpdateInfo {
 	newDigest?: string;
 	// OLD image Env/Labels captured before any pull — for the rebase (#1226, #1256).
 	oldImageConfig?: ImageEnvLabels | null;
+	skipCooldown: boolean;
 }
 
 // Track running update checks to prevent concurrent execution
@@ -205,10 +206,11 @@ export async function runEnvUpdateCheckJob(
 				if (throttle.isThrottled(imageName)) {
 					await log(`    Registry kept rate limiting earlier in this run - checking once, without retries`);
 				}
+				const skipCooldown = isCooldownSkippedByLabel(inspectData.Config?.Labels);
 				const result = await withCheckRetry(() => checkImageUpdateAvailable(
 					imageName, currentImageId, environmentId,
 					pinnedDigestReportVisible(reportPinnedGlobal, inspectData.Config?.Labels),
-					isCooldownSkippedByLabel(inspectData.Config?.Labels),
+					skipCooldown,
 					!isDigestWatchDisabledByLabel(inspectData.Config?.Labels)
 				), { log: (m) => log(`    ${m}`), label: `${container.name} (${imageName}), env ${env.name}`, delays: throttle.delays(imageName) });
 				throttle.noteCheck(imageName, result.error);
@@ -245,12 +247,15 @@ export async function runEnvUpdateCheckJob(
 				}
 
 				if (result.hasUpdate) {
-					// Capture the OLD image's Env/Labels now, before any pull, for the
-					// env/label rebase (#1226, #1256).
+					// Capture the OLD image's Env/Labels/Cmd/Entrypoint now, before any pull, for the
+					// env/label/command rebase. Cmd/Entrypoint are required: a non-null oldImageConfig
+					// stops recreateContainerFromInspect from inspecting the old image itself, so
+					// without them the command rebase keeps the old start command verbatim on the new
+					// image.
 					let oldImageConfig: ImageEnvLabels | null = null;
 					try {
 						const oldImg = await inspectImage(currentImageId, environmentId) as any;
-						oldImageConfig = { Env: oldImg?.Config?.Env, Labels: oldImg?.Config?.Labels };
+						oldImageConfig = oldImageConfigFromInspect(oldImg);
 					} catch {
 						// Best-effort; rebase falls back if unavailable.
 					}
@@ -261,7 +266,8 @@ export async function runEnvUpdateCheckJob(
 						currentImageId,
 						currentDigest: result.currentDigest,
 						newDigest: result.registryDigest,
-						oldImageConfig
+						oldImageConfig,
+						skipCooldown
 					});
 					await log(`    UPDATE AVAILABLE`);
 					await log(`      Current: ${result.currentDigest?.substring(0, 24) || 'unknown'}...`);
@@ -309,7 +315,7 @@ export async function runEnvUpdateCheckJob(
 					}
 					const newer = await checkNewerVersion(
 						imageName,
-						{ ...semverOptions, versionPattern, tagFilter: tagFilterFromLabels(inspectData.Config?.Labels), tagTransform: tagTransformFromLabels(inspectData.Config?.Labels) },
+						{ ...semverOptions, versionPattern, tagFilter: tagFilterFromLabels(inspectData.Config?.Labels), tagTransform: tagTransformFromLabels(inspectData.Config?.Labels), installedVersion: getInstalledImageVersion(inspectData.Config?.Labels) },
 						getTagArtifactKind,
 						result.localDigests ?? [],
 						staleCheck,
@@ -371,7 +377,7 @@ export async function runEnvUpdateCheckJob(
 			await log('');
 			await log(`Newer version tags: ${newSemverFindings.length} new`);
 			await sendEventNotification('newer_version_available', {
-				title: `Newer version tag${newSemverFindings.length !== 1 ? 's' : ''} available on ${env.name}`,
+				title: `Newer version tag${newSemverFindings.length !== 1 ? 's' : ''} available`,
 				message: `${newSemverFindings.length} container${newSemverFindings.length !== 1 ? 's have' : ' has'} a newer version tag published (advisory - not auto-applied):\n${lines}`,
 				type: 'info'
 			}, environmentId);
@@ -450,7 +456,7 @@ export async function runEnvUpdateCheckJob(
 
 						// Step 1: Pull new image
 						await log(`  Pulling ${update.imageName}...`);
-						const pulled = await withPullRetry(() => pullImage(update.imageName, () => {}, environmentId, true), { log: (m) => log(`  ${m}`), label: `${update.containerName} (${update.imageName}), env ${env.name}`, delays: throttle.delays(update.imageName) });
+						const pulled = await withPullRetry(() => pullImage(update.imageName, () => {}, environmentId, update.skipCooldown ? 'skip' : 'enforce'), { log: (m) => log(`  ${m}`), label: `${update.containerName} (${update.imageName}), env ${env.name}`, delays: throttle.delays(update.imageName) });
 						throttle.notePull(update.imageName, null);
 						verifiedImageId = pulled?.imageId;
 						verifiedImageReference = pulled?.reference;
@@ -572,7 +578,7 @@ export async function runEnvUpdateCheckJob(
 					} else {
 						// Simple pull (no scanning or digest-based image)
 						await log(`  Pulling ${update.imageName}...`);
-						const pulled = await withPullRetry(() => pullImage(update.imageName, () => {}, environmentId, true), { log: (m) => log(`  ${m}`), label: `${update.containerName} (${update.imageName}), env ${env.name}`, delays: throttle.delays(update.imageName) });
+						const pulled = await withPullRetry(() => pullImage(update.imageName, () => {}, environmentId, update.skipCooldown ? 'skip' : 'enforce'), { log: (m) => log(`  ${m}`), label: `${update.containerName} (${update.imageName}), env ${env.name}`, delays: throttle.delays(update.imageName) });
 						throttle.notePull(update.imageName, null);
 						verifiedImageId = pulled?.imageId;
 						verifiedImageReference = pulled?.reference;
@@ -595,6 +601,17 @@ export async function runEnvUpdateCheckJob(
 					updatedContainers.push(update.containerName);
 					// Remove from pending table - successfully updated
 					await removePendingContainerUpdate(environmentId, update.containerId);
+
+					// The parent updated, but a dependent sharing its network namespace
+					// (network_mode: service:<parent>) may have failed to repoint and been
+					// left stopped on the dead parent. Count each as a run failure so the
+					// summary and the failure notification surface it, instead of the run
+					// reporting Failed: 0.
+					for (const dep of result.dependentFailures ?? []) {
+						await log(`  WARNING: dependent "${dep}" left stopped (could not reconnect to the new ${update.containerName})`);
+						failCount++;
+						failedContainers.push(dep);
+					}
 				} catch (err: any) {
 					throttle.notePull(update.imageName, err);
 					await log(`  FAILED: ${err.message}`);
@@ -612,7 +629,7 @@ export async function runEnvUpdateCheckJob(
 			// Send notifications
 			if (blockedCount > 0) {
 				await sendEventNotification('auto_update_blocked', {
-					title: `${blockedCount} update(s) blocked in ${env.name}`,
+					title: `${blockedCount} update(s) blocked`,
 					message: blockedContainers.map(c => `- ${c.name}: ${c.reason}`).join('\n'),
 					type: 'warning'
 				}, environmentId);
@@ -623,7 +640,7 @@ export async function runEnvUpdateCheckJob(
 				: blockedCount > 0 ? `All updates blocked in ${env.name}` : `Update failed for all containers in ${env.name}`;
 
 			await sendEventNotification('batch_update_success', {
-				title: successCount > 0 ? `Containers updated in ${env.name}` : blockedCount > 0 ? `Updates blocked in ${env.name}` : `Container updates failed in ${env.name}`,
+				title: successCount > 0 ? 'Containers updated' : blockedCount > 0 ? 'Updates blocked' : 'Container updates failed',
 				message: notificationMessage,
 				type: successCount > 0 && failCount === 0 && blockedCount === 0 ? 'success' : successCount > 0 ? 'warning' : 'error'
 			}, environmentId);
@@ -660,7 +677,7 @@ export async function runEnvUpdateCheckJob(
 			// Pending rows were persisted above
 
 			await sendEventNotification('updates_detected', {
-				title: `Container updates available in ${env.name}`,
+				title: 'Container updates available',
 				message: `${updatesAvailable.length} update(s) available:\n${updateList}`,
 				type: 'info'
 			}, environmentId);

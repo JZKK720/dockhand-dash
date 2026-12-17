@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, rmSync, chmodSync, readFileSync, writeFileSync }
 import { join, resolve, dirname, basename, relative } from 'node:path';
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { GIT_SSH_KEY_PATH_ENV, makeSshKeyPath, removeSshKey } from './git-ssh-key';
+import { GIT_SSH_KEY_PATH_ENV, makeSshKeyPath, cleanupSshKey } from './git-ssh-key';
 import { permissionDeniedMessage } from './git-error';
 import {
 	getGitRepository,
@@ -24,11 +24,13 @@ import { createRunRecorder } from './deploy-run-record';
 import { hashComposeContent, hashEnvFingerprint } from './deploy-run-record-core';
 import { sendEventNotification } from './notifications';
 import { buildBasicAuthHeader } from './git-auth';
-import { assertSafeRepoUrl, assertSafeGitRef, repoFilePath, repoBaseEnvPath, stripUrlCredentials } from './git-url-safety';
+import { assertSafeRepoUrl, assertSafeGitRef, repoFilePath, repoBaseEnvPath, readRepoFile, stripUrlCredentials, incompatibleCredentialReason } from './git-url-safety';
 import { assertSafeRepoTarget } from './git-branch-lookup';
-import { gitDeployDecision, isDeployFailure, DEPLOY_FAILURE_PREFIX, isConcurrentSyncSkip } from './git-deploy-policy';
+import { applyNssWrapperEnv } from './nss-wrapper';
+import { gitDeployDecision, isDeployFailure, DEPLOY_FAILURE_PREFIX, isConcurrentSyncSkip, SYNC_IN_PROGRESS_ERROR } from './git-deploy-policy';
 import { resolveStackBranch } from '../git-stack-branch';
-import { expandValue } from '$lib/utils/env-file-values';
+import { parseEnvFileContent, redactEnvVarsForLog } from './env-file-content-core';
+export { parseEnvFileContent };
 import { envFileFormVars } from './secretproviders/sops-core';
 import {
 	parseManifest,
@@ -144,97 +146,12 @@ export function getGitReposDir(): string {
 	return GIT_REPOS_DIR;
 }
 
-/**
- * Redact all env var values for safe logging. Only key names are preserved.
- */
-function redactEnvVarsForLog(vars: Record<string, string>): Record<string, string> {
-	const redacted: Record<string, string> = {};
-	for (const key of Object.keys(vars)) {
-		redacted[key] = '***';
-	}
-	return redacted;
-}
-
 function getRepoPath(repoId: number): string {
 	return join(GIT_REPOS_DIR, `repo-${repoId}`);
 }
 
 interface GitEnv {
 	[key: string]: string;
-}
-
-const NSS_WRAPPER_LIB = '/usr/lib/libnss_wrapper.so';
-const TMP_PASSWD = '/tmp/dockhand-passwd';
-const TMP_GROUP = '/tmp/dockhand-group';
-
-// Cache the check so we only do it once per process
-let _nssWrapperChecked = false;
-let _nssWrapperNeeded = false;
-
-/**
- * Ensures the current UID exists in /etc/passwd for git/SSH operations.
- * SSH calls getpwuid() which fails with "No user exists for uid XXXX" if the
- * UID isn't in /etc/passwd (common with Docker --user or read-only containers).
- * Creates a temp passwd file and configures LD_PRELOAD with libnss_wrapper.
- */
-async function ensurePasswdEntry(env: GitEnv): Promise<void> {
-	if (_nssWrapperChecked) {
-		if (_nssWrapperNeeded) {
-			env.LD_PRELOAD = env.LD_PRELOAD ? `${env.LD_PRELOAD}:${NSS_WRAPPER_LIB}` : NSS_WRAPPER_LIB;
-			env.NSS_WRAPPER_PASSWD = TMP_PASSWD;
-			env.NSS_WRAPPER_GROUP = TMP_GROUP;
-		}
-		return;
-	}
-	_nssWrapperChecked = true;
-
-	// Check if current UID is in /etc/passwd
-	const uid = process.getuid?.();
-	if (uid === undefined || uid === 0) return; // root or not available
-
-	try {
-		const passwd = readFileSync('/etc/passwd', 'utf-8');
-		const uidStr = `:${uid}:`;
-		if (passwd.split('\n').some(line => {
-			const parts = line.split(':');
-			return parts[2] === String(uid);
-		})) {
-			return; // UID exists, nothing to do
-		}
-	} catch {
-		return; // can't read passwd, bail
-	}
-
-	// UID not found — check if libnss_wrapper is available
-	if (!existsSync(NSS_WRAPPER_LIB)) {
-		console.warn(`[git] UID ${uid} not in /etc/passwd and libnss_wrapper not found — SSH may fail`);
-		return;
-	}
-
-	// Create temp passwd/group with the missing entry
-	try {
-		const gid = process.getgid?.() ?? uid;
-		const passwd = readFileSync('/etc/passwd', 'utf-8');
-		const group = readFileSync('/etc/group', 'utf-8');
-
-		const passwdEntry = `dockhand:x:${uid}:${gid}:Dockhand:/home/dockhand:/bin/sh`;
-		writeFileSync(TMP_PASSWD, passwd.trimEnd() + '\n' + passwdEntry + '\n');
-
-		const gidExists = group.split('\n').some(line => line.split(':')[2] === String(gid));
-		if (gidExists) {
-			writeFileSync(TMP_GROUP, group);
-		} else {
-			writeFileSync(TMP_GROUP, group.trimEnd() + '\n' + `dockhand:x:${gid}:\n`);
-		}
-
-		_nssWrapperNeeded = true;
-		env.LD_PRELOAD = env.LD_PRELOAD ? `${env.LD_PRELOAD}:${NSS_WRAPPER_LIB}` : NSS_WRAPPER_LIB;
-		env.NSS_WRAPPER_PASSWD = TMP_PASSWD;
-		env.NSS_WRAPPER_GROUP = TMP_GROUP;
-		console.log(`[git] Created temp passwd for UID ${uid} with libnss_wrapper`);
-	} catch (err) {
-		console.warn(`[git] Failed to create temp passwd:`, err);
-	}
 }
 
 async function buildGitEnv(credential: GitCredentialData | null): Promise<GitEnv> {
@@ -253,7 +170,7 @@ async function buildGitEnv(credential: GitCredentialData | null): Promise<GitEnv
 	}
 
 	// Ensure current UID is resolvable for SSH/git operations
-	await ensurePasswdEntry(env);
+	applyNssWrapperEnv(env);
 
 	// For HTTPS password/token auth, inject credentials via http.extraHeader env vars
 	// instead of embedding them in the URL (which leaks via /proc/<pid>/cmdline, #1081).
@@ -311,16 +228,10 @@ async function buildGitEnv(credential: GitCredentialData | null): Promise<GitEnv
 	return env;
 }
 
-function cleanupSshKey(credential: GitCredentialData | null, env?: GitEnv): void {
-	if (credential?.authType === 'ssh') {
-		// Removes the exact per-operation key this env created; falls back to the old
-		// deterministic path only if no env is available (legacy callers). See #1413.
-		removeSshKey(credential.id, env);
-	}
-}
-
 function buildRepoUrl(url: string, credential: GitCredentialData | null): string {
 	assertSafeRepoUrl(url);
+	const incompatible = incompatibleCredentialReason(url, credential?.authType);
+	if (incompatible) throw new Error(incompatible);
 	return stripUrlCredentials(url, credential?.authType);
 }
 
@@ -633,6 +544,11 @@ async function testRepositoryConnection(options: {
 }): Promise<TestResult> {
 	const { url, branch, credential } = options;
 
+	const incompatible = incompatibleCredentialReason(url, credential?.authType);
+	if (incompatible) {
+		return { success: false, error: incompatible };
+	}
+
 	const env = await buildGitEnv(credential);
 	assertSafeGitRef(branch);
 	const repoUrl = buildRepoUrl(url, credential);
@@ -789,9 +705,11 @@ export async function listRemoteBranches(options: {
 	const credential = credentialId ? await getGitCredential(credentialId) : null;
 
 	const env = await buildGitEnv(credential);
-	const repoUrl = buildRepoUrl(url, credential);
 
 	try {
+		// buildRepoUrl inside the try so an incompatible credential/URL reason surfaces
+		// through the catch below instead of escaping as a generic 500.
+		const repoUrl = buildRepoUrl(url, credential);
 		const result = await execGit(
 			['ls-remote', '--heads', '--refs', repoUrl],
 			process.cwd(),
@@ -820,7 +738,7 @@ export async function listRemoteBranches(options: {
 	} catch (error: any) {
 		return { branches: [], error: error.message };
 	} finally {
-		cleanupSshKey(credential);
+		cleanupSshKey(credential, env);
 	}
 }
 
@@ -832,7 +750,7 @@ export async function syncRepository(repoId: number): Promise<SyncResult> {
 
 	// Check if sync is already in progress
 	if (repo.syncStatus === 'syncing') {
-		return { success: false, error: 'Sync already in progress' };
+		return { success: false, error: SYNC_IN_PROGRESS_ERROR };
 	}
 
 	const credential = repo.credentialId ? await getGitCredential(repo.credentialId) : null;
@@ -1069,7 +987,7 @@ export async function syncGitStack(stackId: number): Promise<SyncResult> {
 	// Check if sync is already in progress
 	if (gitStack.syncStatus === 'syncing') {
 		console.log(`${logPrefix} ERROR: Sync already in progress`);
-		return { success: false, error: 'Sync already in progress' };
+		return { success: false, error: SYNC_IN_PROGRESS_ERROR };
 	}
 
 	const repo = await getGitRepository(gitStack.repositoryId);
@@ -1190,8 +1108,7 @@ export async function syncGitStack(stackId: number): Promise<SyncResult> {
 
 		const composeContent = readFileSync(composePath, 'utf-8');
 		console.log(`${logPrefix} Compose content length:`, composeContent.length, 'chars');
-		console.log(`${logPrefix} Compose content:`);
-		console.log(composeContent);
+		console.debug(`${logPrefix} Compose content:\n${composeContent}`);
 
 		// Determine the source directory and compose filename
 		// If contextDir is set, use it as the source directory (relative to repo root)
@@ -1677,6 +1594,12 @@ export async function testGitStack(stackId: number): Promise<TestResult> {
 	const effectiveBranch = resolveStackBranch(gitStack, repo);
 
 	const credential = repo.credentialId ? await getGitCredential(repo.credentialId) : null;
+
+	const incompatible = incompatibleCredentialReason(repo.url, credential?.authType);
+	if (incompatible) {
+		return { success: false, error: incompatible };
+	}
+
 	const env = await buildGitEnv(credential);
 	assertSafeGitRef(effectiveBranch);
 	const repoUrl = buildRepoUrl(repo.url, credential);
@@ -1766,8 +1689,8 @@ export async function deployGitStackWithProgress(
 
 	// Check if sync is already in progress
 	if (gitStack.syncStatus === 'syncing') {
-		onProgress({ status: 'error', error: 'Sync already in progress' });
-		return { success: false, error: 'Sync already in progress' };
+		onProgress({ status: 'error', error: SYNC_IN_PROGRESS_ERROR });
+		return { success: false, error: SYNC_IN_PROGRESS_ERROR };
 	}
 
 	const repo = await getGitRepository(gitStack.repositoryId);
@@ -2172,75 +2095,38 @@ export async function listGitStackEnvFiles(stackId: number): Promise<{ files: st
 	}
 }
 
-/**
- * Parse a .env file content into key-value pairs.
- * Handles comments, empty lines, and quoted values.
- */
-export function parseEnvFileContent(
-	content: string,
-	stackName?: string,
-	options?: { expand?: boolean }
-): Record<string, string> {
-	// Expanding is for a DEPLOY, which needs the values a service will see. A caller
-	// showing the file to somebody wants their own text back, references and all -
-	// resolving it there would turn ${DIRECTORY} into a path in front of them, and an
-	// edit saved from that view would flatten the variable for good.
-	const expand = options?.expand !== false;
-	const logPrefix = stackName ? `[Stack:${stackName}]` : '[Git]';
-	const result: Record<string, string> = {};
-	const skippedLines: string[] = [];
-	const invalidKeys: string[] = [];
-
-	console.log(`${logPrefix} ----------------------------------------`);
-	console.log(`${logPrefix} PARSE ENV FILE CONTENT`);
-	console.log(`${logPrefix} ----------------------------------------`);
-	// Never log the file itself or any part of a line: .env files hold secrets.
-	// Only lengths, line numbers, keys and the masked values below go to the log.
-	console.log(`${logPrefix} Raw content length:`, content.length, 'chars');
-
-	const lines = content.split('\n');
-	console.log(`${logPrefix} Total lines:`, lines.length);
-
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		const trimmed = line.trim();
-		// Skip empty lines and comments
-		if (!trimmed || trimmed.startsWith('#')) {
-			if (trimmed) skippedLines.push(`Line ${i + 1} (comment)`);
-			continue;
-		}
-
-		// Find the first = sign
-		const eqIndex = trimmed.indexOf('=');
-		if (eqIndex === -1) {
-			skippedLines.push(`Line ${i + 1} (no =)`);
-			continue;
-		}
-
-		const key = trimmed.substring(0, eqIndex).trim();
-		const value = trimmed.substring(eqIndex + 1).trim();
-
-		// Only add if key is valid env var name
-		if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-			// Quotes are the file's syntax, and a value may refer to an earlier line -
-			// both of which compose resolves before a service ever sees the value.
-			result[key] = expand ? expandValue(value, result) : value;
-		} else {
-			invalidKeys.push(`Line ${i + 1}: "${key}" (invalid key format)`);
-		}
+/** The raw text of an env file in a git stack's repository clone. */
+export async function readGitStackEnvFileContent(
+	stackId: number,
+	envFilePath: string
+): Promise<{ content?: string; error?: string }> {
+	const gitStack = await getGitStack(stackId);
+	if (!gitStack) {
+		return { error: 'Git stack not found' };
 	}
 
-	console.log(`${logPrefix} Parsed env vars count:`, Object.keys(result).length);
-	console.log(`${logPrefix} Parsed env var keys:`, Object.keys(result).join(', '));
-	console.log(`${logPrefix} Parsed env vars (masked):`, JSON.stringify(redactEnvVarsForLog(result), null, 2));
-	if (skippedLines.length > 0) {
-		console.log(`${logPrefix} Skipped lines (${skippedLines.length}):`, skippedLines.slice(0, 10).join('; '));
-	}
-	if (invalidKeys.length > 0) {
-		console.log(`${logPrefix} Invalid keys (${invalidKeys.length}):`, invalidKeys.join('; '));
+	const repoPath = await getStackRepoPath(stackId, gitStack.stackName, gitStack.environmentId);
+	if (!existsSync(repoPath)) {
+		return { error: 'Repository not synced - deploy the stack first' };
 	}
 
-	return result;
+	// Must stay inside the clone; a committed link may lead out, never into a forbidden stack path.
+	let fullPath: string;
+	try {
+		fullPath = repoFilePath(repoPath, envFilePath, 'Env file path');
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : 'Invalid file path' };
+	}
+
+	if (!existsSync(fullPath)) {
+		return { error: `File not found: ${envFilePath}` };
+	}
+
+	try {
+		return { content: readFileSync(fullPath, 'utf-8') };
+	} catch (error: any) {
+		return { error: error.message };
+	}
 }
 
 /**
@@ -2250,30 +2136,13 @@ export async function readGitStackEnvFile(
 	stackId: number,
 	envFilePath: string
 ): Promise<{ vars: Record<string, string>; error?: string }> {
-	const gitStack = await getGitStack(stackId);
-	if (!gitStack) {
-		return { vars: {}, error: 'Git stack not found' };
-	}
-
-	const repoPath = await getStackRepoPath(stackId, gitStack.stackName, gitStack.environmentId);
-	if (!existsSync(repoPath)) {
-		return { vars: {}, error: 'Repository not synced - deploy the stack first' };
-	}
-
-	// Must stay inside the clone; a committed link may lead out, never into a forbidden stack path.
-	let fullPath: string;
-	try {
-		fullPath = repoFilePath(repoPath, envFilePath, 'Env file path');
-	} catch (error) {
-		return { vars: {}, error: error instanceof Error ? error.message : 'Invalid file path' };
-	}
-
-	if (!existsSync(fullPath)) {
-		return { vars: {}, error: `File not found: ${envFilePath}` };
+	const read = await readGitStackEnvFileContent(stackId, envFilePath);
+	if (read.content === undefined) {
+		return { vars: {}, error: read.error };
 	}
 
 	try {
-		const content = readFileSync(fullPath, 'utf-8');
+		const content = read.content;
 		// The editor's reading, shared with every other filler of that form: quoting is
 		// the file's syntax and comes off, while a `${NAME}` reference stays as the user
 		// wrote it rather than being resolved the way a deploy would. This is also the
@@ -2349,7 +2218,8 @@ export async function previewRepoEnvFiles(options: PreviewEnvOptions): Promise<P
 		// Validate containment now (throws on traversal) before any read; the base .env
 		// path itself is derived via repoBaseEnvPath below.
 		repoFilePath(tempDir, composePath, 'Compose path');
-		const safeEnvFilePath = envFilePath ? repoFilePath(tempDir, envFilePath, 'Env file path') : null;
+		// Early rejection of a traversing path; the read below validates again after the clone.
+		if (envFilePath) repoFilePath(tempDir, envFilePath, 'Env file path');
 		assertSafeGitRef(branch);
 		const authenticatedUrl = buildRepoUrl(repoUrl, credential as GitCredentialData | null);
 
@@ -2398,13 +2268,12 @@ export async function previewRepoEnvFiles(options: PreviewEnvOptions): Promise<P
 			console.log(`${logPrefix} No .env file at ${baseEnvPath}`);
 		}
 
-		// Read additional env file if specified — uses the VALIDATED path
-		// (already checked to be inside the temp dir).
-		if (safeEnvFilePath) {
-			const additionalEnvPath = safeEnvFilePath;
-			if (existsSync(additionalEnvPath)) {
-				console.log(`${logPrefix} Reading additional env file: ${additionalEnvPath}`);
-				const content = readFileSync(additionalEnvPath, 'utf-8');
+		// Read additional env file if specified, re-validated against the clone now on disk:
+		// the check before the clone could not see a committed symlink.
+		if (envFilePath) {
+			const content = readRepoFile(tempDir, envFilePath, 'Env file path');
+			if (content !== null) {
+				console.log(`${logPrefix} Reading additional env file: ${envFilePath}`);
 				const additionalVars = envFileFormVars(content);
 				for (const [key, value] of Object.entries(additionalVars)) {
 					vars[key] = value;
@@ -2412,7 +2281,7 @@ export async function previewRepoEnvFiles(options: PreviewEnvOptions): Promise<P
 				}
 				console.log(`${logPrefix} Found ${Object.keys(additionalVars).length} vars in ${envFilePath}`);
 			} else {
-				console.log(`${logPrefix} Additional env file not found: ${additionalEnvPath}`);
+				console.log(`${logPrefix} Additional env file not found: ${envFilePath}`);
 			}
 		}
 

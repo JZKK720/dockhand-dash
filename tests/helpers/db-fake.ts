@@ -50,6 +50,7 @@ type AnyFn = (...args: any[]) => any;
 /** Every $lib/server/db export any test file fakes, across the whole suite. */
 const KNOWN_EXPORTS = [
 	'getBackupConfig',
+	'getBackupConfigs',
 	'getScheduleExecution',
 	'deleteScheduleExecution',
 	'getScheduleExecutions',
@@ -65,8 +66,22 @@ const KNOWN_EXPORTS = [
 	'updateGitStack',
 	'upsertStackSource',
 	'getEnvironment',
+	'logContainerEvent',
 	'getSecretEnvVarsAsRecord',
-	'getNonSecretEnvVarsAsRecord'
+	'getNonSecretEnvVarsAsRecord',
+	'getAuthSettings',
+	'updateAuthSettings',
+	'countAdminUsers',
+	'getPasskeysEnabled',
+	'setPasskeysEnabled',
+	'getEnvironments',
+	'getEnvironmentByName',
+	'createEnvironment',
+	'getEnvironmentPublicIps',
+	'setEnvironmentPublicIp',
+	'getEnvUpdateCheckSettings',
+	'getEnvironmentTimezone',
+	'getImagePruneSettings'
 ] as const;
 
 const impls: Record<string, AnyFn> = {};

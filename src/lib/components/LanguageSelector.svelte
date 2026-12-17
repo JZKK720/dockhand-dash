@@ -35,12 +35,17 @@
 		'es-ES': 'Español',
 		'fr-FR': 'Français',
 		'fr-CA': 'Français (Canada)',
+		it: 'Italiano',
+		nl: 'Nederlands',
 		pl: 'Polski',
 		'zh-CN': '简体中文',
 		ru: 'Русский',
 		uk: 'Українська',
 		'pt-BR': 'Português (Brasil)',
-		tr: 'Türkçe'
+		tr: 'Türkçe',
+		ko: '한국어',
+		bg: 'Български',
+		ja: '日本語'
 	};
 
 	/** What is stored, which is not what is rendered: absent means follow the browser. */
