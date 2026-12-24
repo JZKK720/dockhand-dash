@@ -58,6 +58,10 @@ services:
       - "127.0.0.1:4131:3000"
     environment:
       DATABASE_URL: postgres://dockhand:changeme@postgres:5432/dockhand
+      # Registry calls default to a 10s abort. A page load fires one per image,
+      # so a short network stall turns the whole list into "401" (a failed
+      # bearer-token fetch is reported as 401). 30s keeps the failure real.
+      REGISTRY_REQUEST_TIMEOUT: "30"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - dockhand_data:/app/data
