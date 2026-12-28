@@ -63,6 +63,8 @@ export interface ContainerInfo {
 	 * - null/undefined: Regular container
 	 */
 	systemContainer?: SystemContainerType | null;
+	/** The container Dockhand itself runs in: actions that stop or recreate it are refused. */
+	ownContainer?: boolean;
 	exitCode?: number;
 }
 
@@ -171,6 +173,8 @@ export interface StackContainer {
 	coolingDownHours?: number;
 	/** A newer VERSION tag (semver) for this pinned image, or null. Advisory. */
 	newerVersion?: NewerVersion | null;
+	/** The container Dockhand runs in: editing it would recreate Dockhand itself. */
+	ownContainer?: boolean;
 }
 
 export interface ComposeStackInfo {
@@ -188,6 +192,8 @@ export interface ComposeStackInfo {
 	newerVersionCount?: number;
 	/** How many containers in this stack have a pinned digest that moved (reported, not applied). */
 	pinnedDigestCount?: number;
+	/** Holds the container Dockhand itself runs in: deploy, stop, restart and removal are refused. */
+	ownStack?: boolean;
 	sourceType?: 'external' | 'internal' | 'git';
 	repository?: {
 		id: number;
@@ -217,7 +223,7 @@ export interface GitRepository {
 }
 
 // Grid column configuration types
-export type GridId = 'containers' | 'images' | 'imageTags' | 'networks' | 'stacks' | 'volumes' | 'activity' | 'schedules' | 'audit' | 'environments' | 'backupDestinations' | 'backups' | 'repoSnapshots' | 'vulnerabilities' | 'deploys';
+export type GridId = 'containers' | 'images' | 'imageTags' | 'networks' | 'stacks' | 'volumes' | 'activity' | 'schedules' | 'audit' | 'environments' | 'backupDestinations' | 'backups' | 'repoSnapshots' | 'vulnerabilities' | 'deploys' | 'dhiCatalog';
 
 export interface ColumnConfig {
 	id: string;

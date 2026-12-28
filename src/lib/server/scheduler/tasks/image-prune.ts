@@ -14,6 +14,7 @@ import {
 	appendScheduleExecutionLog
 } from '../../db';
 import { pruneImages } from '../../docker';
+import { invalidateDiskUsage } from '../../disk-usage-cache';
 import { prunedImageCount } from '../../../utils/pruned-image-count';
 import { sendEventNotification } from '../../notifications';
 
@@ -71,7 +72,8 @@ export async function runImagePrune(
 		await log(`Starting image prune (mode: ${pruneMode}, env id ${envId})`);
 
 		// Execute prune
-		const result = await pruneImages(dangling, envId);
+		// A prune that fails part way may still have freed space.
+		const result = await pruneImages(dangling, envId).finally(() => invalidateDiskUsage(envId));
 
 		// Extract space reclaimed and images removed from result; the one-by-one prune
 		// on an engine with a broken label filter does not know the space.
@@ -117,7 +119,7 @@ export async function runImagePrune(
 		// Send success notification only when something was actually cleaned up
 		if (imagesRemoved > 0) {
 			await sendEventNotification('image_prune_success', {
-				title: `Image prune completed — ${env.name}`,
+				title: 'Image prune completed',
 				message: `${imagesRemoved} unused images removed${spaceReclaimed === undefined ? '' : `, ${formatBytes(spaceReclaimed)} disk space reclaimed`}`,
 				type: 'success'
 			}, envId);
@@ -135,7 +137,7 @@ export async function runImagePrune(
 
 		// Send failure notification
 		await sendEventNotification('image_prune_failed', {
-			title: `Image prune failed — ${env.name}`,
+			title: 'Image prune failed',
 			message: `Failed to prune images: ${error.message}`,
 			type: 'error'
 		}, envId);

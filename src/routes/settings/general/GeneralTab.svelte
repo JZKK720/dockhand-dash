@@ -12,7 +12,7 @@
 	import { STACK_LOG_OPERATIONS, type StackLogOperation } from '$lib/utils/stack-log-operations';
 	import CodeEditor from '$lib/components/CodeEditor.svelte';
 	import { appSettings, type DateFormat, type DownloadFormat, type EventCollectionMode, type LabelFilterMode } from '$lib/stores/settings';
-	import { canAccess, authStore } from '$lib/stores/auth';
+	import { canAccess, isAdmin, authStore, canManageInstance } from '$lib/stores/auth';
 	import { toast } from 'svelte-sonner';
 	import ThemeSelector from '$lib/components/ThemeSelector.svelte';
 	import LanguageSelector from '$lib/components/LanguageSelector.svelte';
@@ -41,6 +41,7 @@
 	let compactPorts = $derived($appSettings.compactPorts);
 	let showExposedPorts = $derived($appSettings.showExposedPorts);
 	let showGitCommitHash = $derived($appSettings.showGitCommitHash);
+	let reviewGitDeploys = $derived($appSettings.reviewGitDeploys);
 	let honorProxyLabels = $derived($appSettings.honorProxyLabels);
 	let showImageChangelogLinks = $derived($appSettings.showImageChangelogLinks);
 	let useSelfhstIcons = $derived($appSettings.useSelfhstIcons);
@@ -708,6 +709,28 @@ services:
 							</div>
 							<div class="space-y-1">
 								<div class="flex items-center gap-3">
+									<Label>{m.settings_general_review_git_deploys()}</Label>
+									<Tooltip.Root>
+										<Tooltip.Trigger>
+											<HelpCircle class="w-3.5 h-3.5 text-muted-foreground" />
+										</Tooltip.Trigger>
+										<Tooltip.Content side="top" class="w-96 max-w-[90vw]">
+											<p>{m.settings_general_review_git_deploys_help()}</p>
+										</Tooltip.Content>
+									</Tooltip.Root>
+									<TogglePill
+										checked={reviewGitDeploys}
+										onchange={(checked) => {
+											appSettings.setReviewGitDeploys(checked);
+											toast.success(checked ? m.settings_general_toast_review_git_deploys_on() : m.settings_general_toast_review_git_deploys_off());
+										}}
+										disabled={!$canAccess('settings', 'edit')}
+									/>
+								</div>
+								<p class="text-xs text-muted-foreground">{m.settings_general_review_git_deploys_hint()}</p>
+							</div>
+							<div class="space-y-1">
+								<div class="flex items-center gap-3">
 									<Label>{m.settings_general_proxy_labels()}</Label>
 									<Tooltip.Root>
 										<Tooltip.Trigger>
@@ -1058,7 +1081,7 @@ services:
 							id="grype-image"
 							value={defaultGrypeImage}
 							onblur={handleGrypeImageBlur}
-							disabled={!$canAccess('settings', 'edit')}
+							disabled={!$isAdmin}
 							placeholder={DEFAULT_GRYPE_IMAGE}
 						/>
 						<div class="flex items-center gap-2 flex-wrap">
@@ -1068,7 +1091,7 @@ services:
 									type="button"
 									class="inline-flex items-center gap-1 text-2xs px-1.5 py-0.5 rounded-full border border-green-500/30 bg-green-500/10 text-green-600 hover:bg-green-500/20 transition-colors"
 									onclick={() => applyScannerVersion('grype')}
-									disabled={!$canAccess('settings', 'edit')}
+									disabled={!$isAdmin}
 								>
 									{m.settings_general_scanner_use_version({ version: newerScanners.grype })}
 								</button>
@@ -1083,7 +1106,7 @@ services:
 							id="trivy-image"
 							value={defaultTrivyImage}
 							onblur={handleTrivyImageBlur}
-							disabled={!$canAccess('settings', 'edit')}
+							disabled={!$isAdmin}
 							placeholder={DEFAULT_TRIVY_IMAGE}
 						/>
 						<div class="flex items-center gap-2 flex-wrap">
@@ -1093,7 +1116,7 @@ services:
 									type="button"
 									class="inline-flex items-center gap-1 text-2xs px-1.5 py-0.5 rounded-full border border-green-500/30 bg-green-500/10 text-green-600 hover:bg-green-500/20 transition-colors"
 									onclick={() => applyScannerVersion('trivy')}
-									disabled={!$canAccess('settings', 'edit')}
+									disabled={!$isAdmin}
 								>
 									{m.settings_general_scanner_use_version({ version: newerScanners.trivy })}
 								</button>
@@ -1113,7 +1136,7 @@ services:
 							id="grype-args"
 							value={defaultGrypeArgs}
 							onblur={handleGrypeArgsBlur}
-							disabled={!$canAccess('settings', 'edit')}
+							disabled={!$isAdmin}
 							placeholder={DEFAULT_GRYPE_ARGS}
 						/>
 						<p class="text-xs text-muted-foreground">{splitAtName(m.settings_general_scanner_args_hint)[0]}<code class="bg-muted px-1 rounded">{'{image}'}</code>{splitAtName(m.settings_general_scanner_args_hint)[1]}</p>
@@ -1124,7 +1147,7 @@ services:
 							id="trivy-args"
 							value={defaultTrivyArgs}
 							onblur={handleTrivyArgsBlur}
-							disabled={!$canAccess('settings', 'edit')}
+							disabled={!$isAdmin}
 							placeholder={DEFAULT_TRIVY_ARGS}
 						/>
 						<p class="text-xs text-muted-foreground">{splitAtName(m.settings_general_scanner_args_hint)[0]}<code class="bg-muted px-1 rounded">{'{image}'}</code>{splitAtName(m.settings_general_scanner_args_hint)[1]}</p>
@@ -1151,7 +1174,7 @@ services:
 								value={defaultScannerNetworkMode}
 								onValueChange={handleScannerNetworkModeChange}
 							>
-								<Select.Trigger id="scanner-network-mode" class="w-full" disabled={!$canAccess('settings', 'edit')}>
+								<Select.Trigger id="scanner-network-mode" class="w-full" disabled={!$isAdmin}>
 									<span>{defaultScannerNetworkMode || m.settings_general_scanner_network_default()}</span>
 								</Select.Trigger>
 								<Select.Content>
@@ -1169,7 +1192,7 @@ services:
 								id="scanner-dns"
 								value={defaultScannerDns.join(', ')}
 								onblur={handleScannerDnsBlur}
-								disabled={!$canAccess('settings', 'edit')}
+								disabled={!$isAdmin}
 							/>
 							<p class="text-xs text-muted-foreground">{m.settings_general_scanner_dns_hint()}</p>
 						</div>
@@ -1398,7 +1421,7 @@ services:
 							<TogglePill
 								checked={scheduleCleanupEnabled}
 								onchange={handleScheduleCleanupEnabledChange}
-								disabled={!$canAccess('settings', 'edit')}
+								disabled={!($canAccess('settings', 'edit') && $canManageInstance)}
 							/>
 						</div>
 						<p class="text-xs text-muted-foreground">{m.settings_general_schedule_cleanup_hint()}</p>
@@ -1410,7 +1433,7 @@ services:
 								max="365"
 								value={scheduleRetentionDays}
 								onchange={handleScheduleRetentionChange}
-								disabled={!$canAccess('settings', 'edit') || !scheduleCleanupEnabled}
+								disabled={!($canAccess('settings', 'edit') && $canManageInstance) || !scheduleCleanupEnabled}
 								class="w-20"
 							/>
 							<span class="text-sm text-muted-foreground">{m.settings_general_days()}</span>
@@ -1418,7 +1441,7 @@ services:
 								<CronEditor
 									value={scheduleCleanupCron}
 									onchange={handleScheduleCleanupCronChange}
-									disabled={!$canAccess('settings', 'edit') || !scheduleCleanupEnabled}
+									disabled={!($canAccess('settings', 'edit') && $canManageInstance) || !scheduleCleanupEnabled}
 								/>
 							</div>
 						</div>
@@ -1429,7 +1452,7 @@ services:
 							<TogglePill
 								checked={eventCleanupEnabled}
 								onchange={handleEventCleanupEnabledChange}
-								disabled={!$canAccess('settings', 'edit')}
+								disabled={!($canAccess('settings', 'edit') && $canManageInstance)}
 							/>
 						</div>
 						<p class="text-xs text-muted-foreground">{m.settings_general_event_cleanup_hint()}</p>
@@ -1441,7 +1464,7 @@ services:
 								max="365"
 								value={eventRetentionDays}
 								onchange={handleEventRetentionChange}
-								disabled={!$canAccess('settings', 'edit') || !eventCleanupEnabled}
+								disabled={!($canAccess('settings', 'edit') && $canManageInstance) || !eventCleanupEnabled}
 								class="w-20"
 							/>
 							<span class="text-sm text-muted-foreground">{m.settings_general_days()}</span>
@@ -1449,7 +1472,7 @@ services:
 								<CronEditor
 									value={eventCleanupCron}
 									onchange={handleEventCleanupCronChange}
-									disabled={!$canAccess('settings', 'edit') || !eventCleanupEnabled}
+									disabled={!($canAccess('settings', 'edit') && $canManageInstance) || !eventCleanupEnabled}
 								/>
 							</div>
 						</div>
@@ -1460,7 +1483,7 @@ services:
 							<TogglePill
 								checked={scanRetentionEnabled}
 								onchange={handleScanRetentionEnabledChange}
-								disabled={!$canAccess('settings', 'edit')}
+								disabled={!($canAccess('settings', 'edit') && $canManageInstance)}
 							/>
 						</div>
 						<p class="text-xs text-muted-foreground">
@@ -1474,7 +1497,7 @@ services:
 								max="100"
 								value={scanRetentionKeep}
 								onchange={handleScanRetentionKeepChange}
-								disabled={!$canAccess('settings', 'edit') || !scanRetentionEnabled}
+								disabled={!($canAccess('settings', 'edit') && $canManageInstance) || !scanRetentionEnabled}
 								class="w-20"
 							/>
 							<span class="text-sm text-muted-foreground">{m.settings_general_scan_retention_keep()}</span>
@@ -1485,7 +1508,7 @@ services:
 								max="365"
 								value={scanRetentionGraceDays}
 								onchange={handleScanRetentionGraceChange}
-								disabled={!$canAccess('settings', 'edit') || !scanRetentionEnabled}
+								disabled={!($canAccess('settings', 'edit') && $canManageInstance) || !scanRetentionEnabled}
 								class="w-20 ml-3"
 							/>
 							<span class="text-sm text-muted-foreground">{m.settings_general_scan_retention_grace()}</span>
@@ -1493,7 +1516,7 @@ services:
 								<CronEditor
 									value={scanRetentionCron}
 									onchange={handleScanRetentionCronChange}
-									disabled={!$canAccess('settings', 'edit') || !scanRetentionEnabled}
+									disabled={!($canAccess('settings', 'edit') && $canManageInstance) || !scanRetentionEnabled}
 								/>
 							</div>
 						</div>
@@ -1513,7 +1536,7 @@ services:
 							<TogglePill
 								checked={scannerCleanupEnabled}
 								onchange={handleScannerCleanupEnabledChange}
-								disabled={!$canAccess('settings', 'edit')}
+								disabled={!($canAccess('settings', 'edit') && $canManageInstance)}
 							/>
 						</div>
 						<p class="text-xs text-muted-foreground">{m.settings_general_scanner_cleanup_hint()}</p>
@@ -1522,7 +1545,7 @@ services:
 								<CronEditor
 									value={scannerCleanupCron}
 									onchange={handleScannerCleanupCronChange}
-									disabled={!$canAccess('settings', 'edit')}
+									disabled={!($canAccess('settings', 'edit') && $canManageInstance)}
 								/>
 							</div>
 						{/if}
@@ -1545,7 +1568,7 @@ services:
 							<TogglePill
 								checked={deployLogReconcileEnabled}
 								onchange={handleDeployLogReconcileEnabledChange}
-								disabled={!$canAccess('settings', 'edit')}
+								disabled={!($canAccess('settings', 'edit') && $canManageInstance)}
 							/>
 						</div>
 						<p class="text-xs text-muted-foreground">{m.settings_general_deploy_log_reconcile_hint()}</p>
@@ -1554,7 +1577,7 @@ services:
 								<CronEditor
 									value={deployLogReconcileCron}
 									onchange={handleDeployLogReconcileCronChange}
-									disabled={!$canAccess('settings', 'edit')}
+									disabled={!($canAccess('settings', 'edit') && $canManageInstance)}
 								/>
 							</div>
 						{/if}

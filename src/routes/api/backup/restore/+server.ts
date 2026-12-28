@@ -1,7 +1,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { authorize } from '$lib/server/authorize';
-import { requireBackups } from '$lib/server/backups/route-guards';
+import { requireBackups, backupsAllowedIn } from '$lib/server/backups/route-guards';
 import { runRestore } from '$lib/server/backups';
 import { validateRestoreRequest, type RestoreMode } from '$lib/server/backups/validate';
 import { createJobResponse } from '$lib/server/sse';
@@ -14,7 +14,7 @@ import { guardSnapshotEnvAccess } from '$lib/server/backups/route-guards';
  * @openapi
  * summary: Restore a backup snapshot in-place or to a new location, streaming progress as a Server-Sent Events job
  * description: Returns a text/event-stream that emits `progress` events and a final `result` event. An in-place restore is destructive and requires confirmOverwrite:true. Authorization and snapshot-environment access are checked before the request shape is validated. destinationId from GET /api/backup/destinations. snapshotId from GET /api/backup/snapshots. environmentId from GET /api/environments.
- * body: {destinationId:integer!, snapshotId:string!, mode:string, targetType:string, volumes:array<string>, environmentId:integer, confirmOverwrite:boolean, targetPath:string, targetName:string, postRestore:string, volumeDestinations:array<{}>, restoreSecrets:boolean, skipStackFiles:boolean}
+ * body: {destinationId:integer!, snapshotId:string!, mode:string, targetType:string, volumes:array<string>, environmentId:integer, confirmOverwrite:boolean, targetPath:string, targetName:string, postRestore:string, volumeDestinations:array<{}>, restoreSecrets:boolean, keepGitLink:boolean, skipStackFiles:boolean}
  * body-example: {"destinationId":3,"snapshotId":"a1b2c3d4","mode":"new-location","targetType":"container","targetName":"nextcloud-restored","environmentId":1,"confirmOverwrite":false}
  * resp-200: Server-Sent Events stream of progress and a final result event (status "success" or "error")
  * resp-400: Invalid restore request; the response "issues" array lists the validation problems
@@ -37,6 +37,9 @@ export const POST: RequestHandler = async (event) => {
 	// The client sends false to bring the stack up without them. Only a stack redeploy
 	// consumes this; container restores ignore it.
 	const restoreSecrets = body.restoreSecrets !== false;
+	// An in-place restore of a git stack keeps it bound to its repository unless the client
+	// sends false; any other restore never unlinks a git stack.
+	const keepGitLink = mode !== 'in-place' || body.keepGitLink !== false;
 	// New-location STACK restore: skip the captured compose/.env (data-only restore),
 	// and/or ADOPT the restored stack into Dockhand afterwards (opt-in). Both default off.
 	const skipStackFiles = body.skipStackFiles === true;
@@ -44,11 +47,11 @@ export const POST: RequestHandler = async (event) => {
 	// Authorization gates run BEFORE request validation, so an unauthorized caller
 	// never learns anything about the request shape.
 	// Target environment access (enterprise RBAC).
-	if (body.environmentId && auth.isEnterprise && !await auth.canAccessEnvironment(body.environmentId)) {
+	if (body.environmentId && auth.isEnterprise && !await backupsAllowedIn(auth, 'manage', body.environmentId)) {
 		return json({ error: 'Access denied to target environment' }, { status: 403 });
 	}
 	// Gate on the SNAPSHOT's owning environment too (server-resolved, fail-closed).
-	const denied = await guardSnapshotEnvAccess(auth, body.destinationId, body.snapshotId);
+	const denied = await guardSnapshotEnvAccess(auth, body.destinationId, body.snapshotId, 'manage');
 	if (denied) return denied;
 
 	// Validate the request shape (all errors at once). Enforces the destructive-
@@ -65,6 +68,7 @@ export const POST: RequestHandler = async (event) => {
 		postRestore,
 		targetName: body.targetName,
 		volumeDestinations,
+		targetType: body.targetType === 'stack' ? 'stack' : 'container',
 	});
 	if (!check.ok) {
 		return json({ error: 'Invalid restore request', issues: check.issues }, { status: 400 });
@@ -74,7 +78,7 @@ export const POST: RequestHandler = async (event) => {
 
 	// The service also enforces snapshot ownership; thread the caller's access
 	// context so the enterprise environment gate is applied there too.
-	const access = { isEnterprise: auth.isEnterprise, canAccessEnvironment: (id: number) => auth.canAccessEnvironment(id) };
+	const access = { isEnterprise: auth.isEnterprise, canAccessEnvironment: (id: number) => backupsAllowedIn(auth, 'manage', id) };
 
 	return createJobResponse(async (send) => {
 		const result = await runRestore(
@@ -91,6 +95,7 @@ export const POST: RequestHandler = async (event) => {
 				postRestore,
 				volumeDestinations,
 				restoreSecrets,
+				keepGitLink,
 				skipStackFiles,
 			},
 			access,

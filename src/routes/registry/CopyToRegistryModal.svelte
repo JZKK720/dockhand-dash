@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { parseRegistryUrl } from '$lib/utils/registry-url';
+	import { isDhiRegistry } from '$lib/utils/dhi-registry';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
@@ -75,7 +77,7 @@
 
 	// Computed
 	const sourceRegistry = $derived(registries.find(r => r.id === sourceRegistryId));
-	const pushableRegistries = $derived(registries.filter(r => !isDockerHub(r) && r.id !== sourceRegistryId));
+	const pushableRegistries = $derived(registries.filter(r => !isDockerHub(r) && !isDhiRegistry(r.url) && r.id !== sourceRegistryId));
 	const targetRegistry = $derived(registries.find(r => r.id === targetRegistryId));
 
 	const fullSourceImageName = $derived(() => {
@@ -87,9 +89,8 @@
 		const alreadyTagged = imageName.lastIndexOf(':') > lastSlash || imageName.includes('@');
 		const imageWithTag = alreadyTagged ? imageName : `${imageName}:${tagToUse}`;
 		if (sourceRegistry && !isDockerHub(sourceRegistry)) {
-			const urlObj = new URL(sourceRegistry.url);
 			// Include both host and path (e.g., registry.example.com/organization)
-			const hostWithPath = urlObj.host + (urlObj.pathname !== '/' ? urlObj.pathname.replace(/\/$/, '') : '');
+			const hostWithPath = parseRegistryUrl(sourceRegistry.url).fullRegistry;
 			// Caller (e.g. registry browser) may already pass an image name with the host prefixed (#1220).
 			return imageWithTag.startsWith(hostWithPath + '/')
 				? imageWithTag
@@ -101,8 +102,7 @@
 	const targetImageName = $derived(() => {
 		if (!targetRegistryId || !targetRegistry) return customTag || 'image:latest';
 		// Include both host and path (e.g., registry.example.com/organization)
-		const url = new URL(targetRegistry.url);
-		const hostWithPath = url.host + (url.pathname !== '/' ? url.pathname.replace(/\/$/, '') : '');
+		const hostWithPath = parseRegistryUrl(targetRegistry.url).fullRegistry;
 		const tag = customTag ? (customTag.includes(':') ? customTag : customTag + ':latest') : 'image:latest';
 		return `${hostWithPath}/${tag}`;
 	});

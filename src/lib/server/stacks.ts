@@ -5,11 +5,13 @@
  * All lifecycle operations use docker compose commands.
  */
 
+import type { ContainerInfo } from './docker';
 import { existsSync, mkdirSync, rmSync, readdirSync, cpSync, statSync, lstatSync, readlinkSync, unlinkSync, renameSync, readFileSync, writeFileSync, realpathSync, accessSync, constants as fsConstants } from 'node:fs';
 import { attachResolvedSecrets } from './resolved-secrets.js';
 import { join, resolve, relative, dirname, basename, isAbsolute, normalize as pathNormalize, sep as pathSep } from 'node:path';
 import { judgeSymlink } from './stack-symlinks';
 import { isForbiddenStackPath, holdsForbiddenStackPath, isProtectedPath } from './fs-guard';
+import { composeEnvFiles } from './compose-env-files-core';
 import { stripReservedEnvKeys } from './env-key-guard';
 import { spawn as nodeSpawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
@@ -30,7 +32,7 @@ import {
 import { buildComposeOperationArgs, runsSeparateBuild, pullThenUp, pullBuildThenUp, stepOptions, deployPlan } from './compose-args';
 import { findStackNameCollision, getStackPathHintsFromContainers, moveStackFilePathCrossDevice, resolveStackDirForLayout } from './stack-path-utils';
 import { isValidStackName } from './stack-name-guard';
-import { readDirFilesAsMap, reportSkippedStackFiles, StackPayloadTooLargeError, type StackFilesPayload } from './stack-files-core';
+import { readDirFilesAsMap, reportSkippedStackFiles, StackPayloadTooLargeError, fitStackFilesForHawser, hawserTransferLimit, type StackFilesPayload } from './stack-files-core';
 import { db, environments, eq } from './db/drizzle.js';
 import { isAllowedStackFilename } from './stack-filename';
 import { coolingDown as coolingDownRows, containerCooldownFields } from '$lib/utils/pending-update-rows';
@@ -69,11 +71,14 @@ import { deleteGitStackFiles, parseEnvFileContent } from './git';
 import { isDeletableStackDir } from './stack-delete-guard';
 import { cleanPem } from '$lib/utils/pem';
 import { quoteForEnvFile } from '$lib/utils/env-file-values';
-import { rewriteComposeVolumePaths, getHostDataDir } from './host-path';
+import { rewriteComposeVolumePaths, getHostDataDir, getOwnContainerId } from './host-path';
+import { SELF_STOPPING_COMPOSE_OPS, wouldStopOwnContainer, OWN_STACK_REFUSED } from './own-container-core';
 import { compareContainerOrder } from './container-labels';
 import { stackLabelTags, type LabelTagSpec } from '$lib/utils/tags-core';
 import { pendingRowsToClear } from './pending-updates-core';
-import { buildDockhandOverrideFile } from './dockhand-override-file';
+import { shouldCleanupStackContainer } from './stack-orphan-core';
+import { buildDockhandOverrideFile, planDockhandOverrideFile } from './dockhand-override-file';
+import { withComposeRateLimitRetry } from './pull-retry';
 
 // =============================================================================
 // TYPES
@@ -101,6 +106,13 @@ export interface StackOperationResult {
 	success: boolean;
 	output?: string;
 	error?: string;
+	/**
+	 * A non-fatal problem the operation chose to continue past. removeStack sets it
+	 * when a forced removal swallows a failed `docker compose down`: the stack is gone
+	 * but `down` never reached volume cleanup, so volumes may be left behind. Callers
+	 * surface it to the user instead of reporting a clean success.
+	 */
+	warning?: string;
 	/** The docker compose command that was executed (for debugging/testing) */
 	command?: string;
 	/** Result of applying git deletion sync (files removed / kept, with reasons) */
@@ -165,6 +177,8 @@ export interface ComposeStackInfo {
 	name: string;
 	containers: string[];
 	containerDetails: ContainerDetail[];
+	/** Holds the container Dockhand itself runs in (see refuseOwnStack). */
+	ownStack?: boolean;
 	status: 'running' | 'stopped' | 'partial' | 'restarting' | 'created';
 	sourceType?: StackSourceType;
 	hasComposeFile?: boolean;
@@ -298,14 +312,16 @@ export { collectProcess };
  * Deploy ships the stack dir as stackFiles so the agent materializes the tree and runs
  * `-f <dir>/compose.yaml`; the lifecycle ops didn't, so the agent fell back to `-f -`
  * (stdin) and any include:/sibling file the compose references was ABSENT on the agent,
- * breaking down/stop (#1240). Give them the same map. Ignored by local/socket/direct
- * (executeLocalCompose has no stackFiles param); only the Hawser branch consumes it.
+ * breaking down/stop (#1240). Give them the same map. Read only for a Hawser env:
+ * local/socket/direct run from the stack dir on disk (executeLocalCompose has no stackFiles).
  * Best-effort: a missing/unreadable dir returns undefined -> exact prior behavior.
  */
-async function lifecycleStackFiles(stackDir?: string, requireFiles = false): Promise<StackFilesPayload | undefined> {
+async function lifecycleStackFiles(stackDir?: string, requireFiles = false, envId?: number | null): Promise<StackFilesPayload | undefined> {
 	if (!stackDir || !existsSync(stackDir)) return undefined;
 	try {
-		const { files, modes, skipped } = await readDirFilesAsMap(stackDir);
+		if (!envId || !isHawserConnection(await getEnvironment(envId))) return undefined;
+		// A Hawser recreate checks the heap-based send cap here, before its stop runs.
+		const { files, modes, skipped } = await readDirFilesAsMap(stackDir, requireFiles ? hawserTransferLimit() : undefined);
 		return Object.keys(files).length > 0 ? { files, modes, skipped } : undefined;
 	} catch (e) {
 		// stop/down/start operate on running containers and do not need the tree, so a
@@ -1307,12 +1323,7 @@ async function executeLocalCompose(
 			for (const change of rewriteResult.changes) {
 				console.log(`${logPrefix} [HostPath]${change}`);
 			}
-			console.log(`${logPrefix} [HostPath] Translated compose content:`);
-			console.log(`${logPrefix} [HostPath] ----------------------------------------`);
-			for (const line of finalComposeContent.split('\n')) {
-				console.log(`${logPrefix} [HostPath] ${line}`);
-			}
-			console.log(`${logPrefix} [HostPath] ----------------------------------------`);
+			console.debug(`${logPrefix} [HostPath] Translated compose content:\n${finalComposeContent}`);
 		}
 	}
 
@@ -1477,18 +1488,23 @@ async function executeLocalCompose(
 		args.push('--env-file', customEnvPath);
 	}
 
-	// For git stacks: write non-secret overrides to .env.dockhand and add as second --env-file.
+	// For git stacks: write non-secret overrides to .env.dockhand.
 	// Docker Compose applies env files in order, so later files override earlier ones.
 	// This lets the repo's .env provide defaults while our overrides take precedence.
 	// Secrets are still injected via shell env only (never written to disk).
-	// ONLY when there ARE overrides: any --env-file on the CLI suppresses Compose's
-	// auto-discovery of the adjacent default .env, so writing one for a zero-var stack
-	// would blank a subdir compose's own .env interpolation (#1136). Internal/adopted
-	// stacks already have their non-secrets in the .env file written by the UI.
-	if (useOverrideFile && envVars && Object.keys(envVars).length > 0) {
+	// Always write the file (header-only when empty) so a removed override is cleared on
+	// disk and a compose referencing env_file: .env.dockhand still resolves. Attach the
+	// CLI --env-file only when overrides exist: any --env-file suppresses Compose's
+	// auto-discovery of the adjacent default .env, so a zero-var stack must not pass one
+	// or it blanks a subdir compose's own .env interpolation. Internal/adopted stacks
+	// already have their non-secrets in the .env file written by the UI.
+	const overridePlan = planDockhandOverrideFile(!!useOverrideFile, envVars);
+	if (overridePlan.shouldWrite) {
 		const overrideEnvPath = join(composeFileDir, '.env.dockhand');
-		writeFileSync(overrideEnvPath, buildDockhandOverrideFile(envVars));
-		args.push('--env-file', overrideEnvPath);
+		writeFileSync(overrideEnvPath, overridePlan.content);
+		if (overridePlan.attachCliArg) {
+			args.push('--env-file', overrideEnvPath);
+		}
 	}
 
 	if (useStdin) {
@@ -1678,6 +1694,17 @@ async function executeComposeViaHawser(
 	// Import dockerFetch dynamically to avoid circular dependency
 	const { dockerFetch } = await import('./docker.js');
 
+	const fit = fitStackFilesForHawser(stackFiles, operation, hawserTransferLimit());
+	if (fit.error) {
+		console.error(`${logPrefix} ${fit.error}`);
+		return { success: false, output: '', error: fit.error };
+	}
+	if (stackFiles && !fit.files) {
+		console.log(`${logPrefix} Stack files exceed the transfer limit; running ${operation} without them`);
+		stackFileModes = undefined;
+	}
+	stackFiles = fit.files;
+
 	// Merge envVars and secretVars for passing to Hawser
 	// Hawser will inject ALL these as shell environment variables (secrets are NOT written to .env)
 	const allEnvVars = { ...stripReservedEnvKeys(envVars), ...stripReservedEnvKeys(secretVars) };
@@ -1749,6 +1776,16 @@ async function executeComposeViaHawser(
 			console.log(`${logPrefix} Sending ${registries.length} registry credentials to Hawser`);
 		}
 
+		// When a stack's only non-secret var is marked secret, no .env is generated and so
+		// none is sent; the agent must delete the stale plaintext .env it wrote earlier, or
+		// compose keeps reading the old value from the host. `files` is final here, so a .env
+		// we ARE sending is never listed. Deploy ops only; the agent re-checks its allow-list.
+		// (.env.dockhand on the Hawser deploy path is intentionally not cleared here - clearing it safely needs the
+		// agent to drive the --env-file list so a header-only file still resolves env_file:
+		// without being forced onto the command line, which is deferred to a follow-up.)
+		const clearEnvFiles =
+			(operation === 'up' || operation === 'build') && !('.env' in files) ? ['.env'] : [];
+
 		const body = JSON.stringify({
 			operation,
 			projectName: stackName,
@@ -1775,6 +1812,7 @@ async function executeComposeViaHawser(
 				: undefined,
 			// Stack deletion (#1162): remove the agent-side stack dir on down
 			removeFiles: removeFiles || false,
+			clearEnvFiles: clearEnvFiles.length > 0 ? clearEnvFiles : undefined,
 			// Ask the agent to also send its output line by line while the command runs.
 			// Old agents ignore the field and just return the block as before.
 			streamOutput: !!onLine
@@ -1871,10 +1909,38 @@ async function executeComposeViaHawser(
 			success: false,
 			output: '',
 			error: isStringLength
-				? `Stack files too large to send via Hawser. The repository may contain large binary files. Consider using a .dockerignore or moving large files out of the compose directory.`
+				? `Stack files too large to send via Hawser. Give the Dockhand container more memory, or move large files out of the stack directory (the compose folder, or the context directory when one is set).`
 				: redactSecretVars(`Failed to ${operation} via Hawser: ${err.message}`, secretVars)
 		};
 	}
+}
+
+/**
+ * Refuse an operation that would stop the container Dockhand runs in, or null to allow
+ * it. Called at the entry of every stop/restart/down/remove path, before compose or the
+ * container fallback, and again for compose `up`. Containers are found by the project
+ * label, so stacks without a compose file are covered. Not in a container: nothing to protect.
+ */
+async function refuseOwnStack(
+	operation: string,
+	stackName: string,
+	envId?: number | null
+): Promise<StackOperationResult | null> {
+	if (!SELF_STOPPING_COMPOSE_OPS.includes(operation)) return null;
+	const ownId = getOwnContainerId();
+	if (!ownId) return null;
+	let ids: string[] = [];
+	try {
+		const { dockerJsonRequest } = await import('./docker.js');
+		const filters = encodeURIComponent(JSON.stringify({ label: [`com.docker.compose.project=${stackName}`] }));
+		const containers = await dockerJsonRequest<{ Id: string }[]>(`/containers/json?all=true&filters=${filters}`, {}, envId);
+		ids = (containers ?? []).map((c) => c.Id);
+	} catch {
+		return null;
+	}
+	if (!wouldStopOwnContainer(operation, ids, ownId)) return null;
+	console.warn(`[Stack:${stackName}] Refused '${operation}': the stack contains Dockhand's own container`);
+	return { success: false, output: '', error: OWN_STACK_REFUSED };
 }
 
 /**
@@ -1894,6 +1960,9 @@ async function executeComposeCommand(
 	onLine?: (line: string) => void
 ): Promise<StackOperationResult> {
 	const { stackName, envId, forceRecreate, build, noBuildCache, pullBase, noBuild, pullPolicy, removeVolumes, stackFiles, stackFileModes, stackFilesSkipped, workingDir, composePath, envPath, useOverrideFile, serviceName, composeFileName, filesToDelete, removeFiles, keepOnHost } = options;
+
+	const refused = await refuseOwnStack(operation, stackName, envId);
+	if (refused) return refused;
 
 	// Stack deployments (including Git automation) are outside the container-update cooldown.
 
@@ -1935,24 +2004,27 @@ async function executeComposeCommand(
 			// For Hawser deployments, we need to read the .env file and send variables via envVars
 			// because Docker Compose on the remote host may not auto-read the .env file reliably.
 			// Local deployments use --env-file flag, but Hawser needs variables injected via shell env.
-			let hawserEnvVars = envVars;
-			if (envPath && existsSync(envPath)) {
+			// The same env files the local path passes as --env-file, in the same order:
+			// the .env beside the compose file < the configured env file < envVars (DB overrides).
+			// secretVars are handled separately in executeComposeViaHawser.
+			let fileVars: Record<string, string> | undefined;
+			for (const file of composeEnvFiles(composePath, envPath)) {
+				if (!existsSync(file) || isForbiddenStackPath(file)) continue;
 				try {
-					const envFileContent = readFileSync(envPath, 'utf-8');
+					const envFileContent = readFileSync(file, 'utf-8');
 					const parsedEnvFileVars = parseEnvFileContent(envFileContent, stackName);
 					// A SOPS file's metadata and ciphertext are no values to inject; its
 					// decrypted values arrive as secretVars.
 					const envFileVars = isSopsDotenv(envFileContent)
 						? withoutSopsArtifacts(parsedEnvFileVars)
 						: parsedEnvFileVars;
-					// Merge: envFileVars (lowest) < envVars (DB overrides)
-					// secretVars are handled separately in executeComposeViaHawser
-					hawserEnvVars = { ...envFileVars, ...(envVars || {}) };
-					console.log(`[Stack:${stackName}] Read ${Object.keys(envFileVars).length} vars from .env file for Hawser injection`);
+					fileVars = { ...fileVars, ...envFileVars };
+					console.log(`[Stack:${stackName}] Read ${Object.keys(envFileVars).length} vars from ${basename(file)} for Hawser injection`);
 				} catch (err) {
-					console.warn(`[Stack:${stackName}] Failed to read .env file at ${envPath}:`, err);
+					console.warn(`[Stack:${stackName}] Failed to read env file at ${file}:`, err);
 				}
 			}
+			const hawserEnvVars = fileVars ? { ...fileVars, ...(envVars || {}) } : envVars;
 
 			// Include compose override file if it exists alongside the compose file
 			let hawserStackFiles = stackFiles;
@@ -2129,13 +2201,14 @@ async function executeComposeCommand(
 // =============================================================================
 
 /**
- * List all compose stacks from Docker containers
+ * List all compose stacks from Docker containers. `listed`: the environment's containers
+ * already listed by the caller, to list once.
  */
-export async function listComposeStacks(envId?: number | null): Promise<ComposeStackInfo[]> {
+export async function listComposeStacks(envId?: number | null, listed?: Promise<ContainerInfo[]>): Promise<ComposeStackInfo[]> {
 	// Import dynamically to avoid circular dependency
 	const { listContainers } = await import('./docker.js');
 
-	const containers = await listContainers(true, envId);
+	const containers = await (listed ?? listContainers(true, envId));
 	const stacks = new Map<string, Set<string>>();
 
 	// Container IDs with a pending DIGEST image update (the classic amber icon).
@@ -2235,7 +2308,8 @@ export async function listComposeStacks(envId?: number | null): Promise<ComposeS
 					updateAvailable: pendingUpdateIds.has(c.id),
 					pinnedToDigest: pinnedDigestIds.has(c.id),
 					...containerCooldownFields(coolingDownHoursById, c.id),
-					newerVersion: newerVersionById.get(c.id) ?? null
+					newerVersion: newerVersionById.get(c.id) ?? null,
+					ownContainer: c.ownContainer
 				};
 			})
 			.sort(compareContainerOrder);
@@ -2244,6 +2318,7 @@ export async function listComposeStacks(envId?: number | null): Promise<ComposeS
 			name,
 			containers: Array.from(containerIds),
 			containerDetails,
+			ownStack: stackContainers.some((c) => c.ownContainer),
 			// The union of what this stack's containers name: compose keeps a
 			// project-level label off the containers, so a service label is the only
 			// one that reaches the daemon.
@@ -2309,9 +2384,11 @@ async function cleanupOrphanStackContainers(
 ): Promise<void> {
 	try {
 		const containers = await getStackContainers(stackName, envId);
-		const targets = containers.filter(
-			(c) => c.state === 'running' || c.state === 'restarting'
-		);
+		// Decision is the pure shouldCleanupStackContainer (unit-tested): 'restart' acts only
+		// on orphans so the recreate post-step never bounces a compose service (which kills a
+		// network_mode: service:X dependent mid-startup); stop/remove sweep every running
+		// container as a teardown safety net.
+		const targets = containers.filter((c) => shouldCleanupStackContainer(operation, c.state, c.labels));
 		if (targets.length === 0) return;
 
 		const { stopContainer, removeContainer, restartContainer } = await import('./docker.js');
@@ -2422,6 +2499,8 @@ export interface RequireComposeResult {
 	composePath?: string;
 	/** Full path to the env file (for --env-file flag) */
 	envPath?: string;
+	/** The .env next to the compose file, when envPath is a git stack's configured env file */
+	dotEnvPath?: string;
 	/** Stack source type (internal/git/external), plumbed through from getStackComposeFile to avoid a redundant getStackSource lookup in callers */
 	sourceType?: StackSourceType;
 }
@@ -2469,6 +2548,7 @@ export async function requireComposeFile(
 	// For stacks with custom composePath (adopted/external), derive envPath from same directory
 	// For internal stacks, use the default data directory
 	let envFilePath: string | null = null;
+	let dotEnvPath: string | undefined;
 
 	if (composeResult.composePath) {
 		// Adopted/external stack with custom compose path
@@ -2479,8 +2559,12 @@ export async function requireComposeFile(
 			// Explicitly no env file (user selected "no .env")
 			envFilePath = null;
 		} else {
-			// envPath is null - look for .env next to the compose file
-			envFilePath = join(dirname(composeResult.composePath), '.env');
+			// envPath is null - a git stack's configured env file as the deploy placed it,
+			// else the .env next to the compose file (compose reads that one as well).
+			const besideCompose = join(dirname(composeResult.composePath), '.env');
+			const gitEnvFile = composeResult.sourceType === 'git' ? await gitStackEnvFileOnDisk(stackName, envId) : null;
+			envFilePath = gitEnvFile ?? besideCompose;
+			if (gitEnvFile) dotEnvPath = besideCompose;
 		}
 	} else {
 		// Internal stack - use default data directory location
@@ -2505,6 +2589,7 @@ export async function requireComposeFile(
 		stackDir: composeResult.stackDir,
 		composePath: composeResult.composePath ?? undefined,
 		envPath: envFilePath ?? undefined,
+		dotEnvPath,
 		sourceType: composeResult.sourceType
 	};
 }
@@ -2554,8 +2639,11 @@ export async function redeployStackFromDir(
 	// same way the start/restart/deploy paths do - this path loaded raw DB secrets, so a
 	// secret-marked reference would otherwise reach the container as the literal string.
 	const source = await getStackSource(stackName, envId ?? undefined);
+	// A git stack layers its Dockhand overrides over the repo env through .env.dockhand,
+	// as its deploy does; an internal stack's .env already holds them.
+	const isGitStack = source?.sourceType === 'git';
 	const resolved = await resolveProviderEnvVars(
-		{ ...(envVars ?? {}) },
+		isGitStack ? await getNonSecretEnvVarsAsRecord(stackName, envId) : { ...(envVars ?? {}) },
 		{ ...secretVars },
 		`[Stack:${stackName}]`,
 		source?.secretProviderId,
@@ -2565,31 +2653,39 @@ export async function redeployStackFromDir(
 	);
 	envVars = resolved.dbNonSecretVars;
 	secretVars = resolved.secretVars;
+	// A git stack's configured env file as its deploy placed it; compose then reads the .env
+	// beside the compose file and this one, as a git deploy does.
+	const gitEnvRel = isGitStack && source?.gitStack ? gitStackEnvFileRelPath(source.gitStack) : null;
+	const gitEnvFile = gitEnvRel ? join(stackDir, gitEnvRel) : null;
+	const configuredEnvPath = gitEnvFile && existsSync(gitEnvFile) && !isForbiddenStackPath(gitEnvFile) && !isProtectedPath(gitEnvFile)
+		? gitEnvFile
+		: undefined;
 	// For Hawser, ship the entire tree (compose + include:d files + sidecars + .env), except the
 	// bind sources an in-place restore has just written on the host (`keepOnHost`).
 	const { withoutBindSources } = await import('./remote-staging-plan');
-	const payload = await readDirFilesAsMap(stackDir);
-	const stackFiles = withoutBindSources(payload.files, keepOnHost);
+	const payload = envId && isHawserConnection(await getEnvironment(envId)) ? await readDirFilesAsMap(stackDir) : undefined;
+	const stackFiles = payload ? withoutBindSources(payload.files, keepOnHost) : undefined;
 	// Drop modes for any file withoutBindSources filtered out, so no orphan mode is sent.
-	const stackFileModes = Object.fromEntries(
-		Object.entries(payload.modes).filter(([rel]) => Object.hasOwn(stackFiles, rel))
-	);
+	const stackFileModes = payload && stackFiles
+		? Object.fromEntries(Object.entries(payload.modes).filter(([rel]) => Object.hasOwn(stackFiles, rel)))
+		: undefined;
 	return await executeComposeCommand(
 		'up',
 		{
 			stackName, envId,
 			workingDir: stackDir,
 			composePath,
-			envPath: hasEnv ? envPath : undefined,
+			envPath: configuredEnvPath ?? (hasEnv ? envPath : undefined),
 			composeFileName,
 			stackFiles,
 			stackFileModes,
-			stackFilesSkipped: payload.skipped,
+			stackFilesSkipped: payload?.skipped,
 			// A restore rewrote the stack dir and swapped the volume data underneath the
 			// stack. Force-recreate so the container is rebuilt fresh against the restored
 			// state; a plain `up` sees the unchanged compose and only restarts the stopped
 			// container, which can leave it not-yet-running after an in-place swap.
 			forceRecreate: true,
+			useOverrideFile: isGitStack,
 			keepOnHost
 		},
 		composeContent,
@@ -2640,7 +2736,7 @@ export async function startStack(
 	// via getStackComposeFile/getStackSource) to avoid a redundant DB lookup.
 	const isGitStack = result.sourceType === 'git';
 
-	const opts: ComposeCommandOptions = { stackName, envId, workingDir: result.stackDir, composePath: result.composePath, envPath: result.envPath, useOverrideFile: isGitStack, ...stackFileOpts(await lifecycleStackFiles(result.stackDir)) };
+	const opts: ComposeCommandOptions = { stackName, envId, workingDir: result.stackDir, composePath: result.composePath, envPath: result.envPath, useOverrideFile: isGitStack, ...stackFileOpts(await lifecycleStackFiles(result.stackDir, false, envId)) };
 
 	// Check if containers exist for this stack. If they do, use 'start' to resume
 	// them (preserves container IDs, avoids Traefik race conditions from recreation).
@@ -2675,6 +2771,9 @@ export async function stopStack(
 	envId?: number | null,
 	onLine?: (line: string) => void
 ): Promise<StackOperationResult> {
+	const refused = await refuseOwnStack('stop', stackName, envId);
+	if (refused) return refused;
+
 	const result = await requireComposeFile(stackName, envId);
 
 	if (!result.success) {
@@ -2698,7 +2797,7 @@ export async function stopStack(
 
 	const composeResult = await executeComposeCommand(
 		'stop',
-		{ stackName, envId, workingDir: result.stackDir, composePath: result.composePath, envPath: result.envPath, useOverrideFile: isGitStack, ...stackFileOpts(await lifecycleStackFiles(result.stackDir)) },
+		{ stackName, envId, workingDir: result.stackDir, composePath: result.composePath, envPath: result.envPath, useOverrideFile: isGitStack, ...stackFileOpts(await lifecycleStackFiles(result.stackDir, false, envId)) },
 		result.content!,
 		result.nonSecretVars,
 		result.secretVars,
@@ -2731,6 +2830,9 @@ export async function restartStack(
 	mode: 'restart' | 'ordered' | 'recreate' = 'restart',
 	onLine?: (line: string) => void
 ): Promise<StackOperationResult> {
+	const refused = await refuseOwnStack('restart', stackName, envId);
+	if (refused) return refused;
+
 	const result = await requireComposeFile(stackName, envId);
 
 	if (!result.success) {
@@ -2746,7 +2848,7 @@ export async function restartStack(
 
 	// requireFiles: a recreate rebuilds from the tree, so an oversize stack must fail here
 	// rather than recreate from the compose file alone.
-	const opts: ComposeCommandOptions = { stackName, envId, workingDir: result.stackDir, composePath: result.composePath, envPath: result.envPath, useOverrideFile: isGitStack, ...stackFileOpts(await lifecycleStackFiles(result.stackDir, mode === 'recreate')) };
+	const opts: ComposeCommandOptions = { stackName, envId, workingDir: result.stackDir, composePath: result.composePath, envPath: result.envPath, useOverrideFile: isGitStack, ...stackFileOpts(await lifecycleStackFiles(result.stackDir, mode === 'recreate', envId)) };
 
 	let composeResult: StackOperationResult;
 
@@ -2786,6 +2888,9 @@ export async function downStack(
 	removeVolumes = false,
 	onLine?: (line: string) => void
 ): Promise<StackOperationResult> {
+	const refused = await refuseOwnStack('down', stackName, envId);
+	if (refused) return refused;
+
 	const result = await requireComposeFile(stackName, envId);
 
 	if (!result.success) {
@@ -2804,7 +2909,7 @@ export async function downStack(
 
 	const composeResult = await executeComposeCommand(
 		'down',
-		{ stackName, envId, removeVolumes, workingDir: result.stackDir, composePath: result.composePath, envPath: result.envPath, useOverrideFile: isGitStack, ...stackFileOpts(await lifecycleStackFiles(result.stackDir)) },
+		{ stackName, envId, removeVolumes, workingDir: result.stackDir, composePath: result.composePath, envPath: result.envPath, useOverrideFile: isGitStack, ...stackFileOpts(await lifecycleStackFiles(result.stackDir, false, envId)) },
 		result.content!,
 		result.nonSecretVars,
 		result.secretVars,
@@ -2888,7 +2993,15 @@ export async function removeStack(
 	if (!isValidStackName(stackName)) {
 		return { success: false, error: 'Invalid stack name' };
 	}
+	// Before the lock and the forced path: force must not override this refusal.
+	const refused = await refuseOwnStack('down', stackName, envId);
+	if (refused) return refused;
 	return withStackLock(stackName, async () => {
+		// A forced removal continues past a failed `docker compose down`, but that down is
+		// what removes volumes - so a swallowed failure can leave volumes behind silently.
+		// Captured here and surfaced on the success result instead of reporting a clean ok.
+		let downWarning: string | undefined;
+
 		// Get compose file (may not exist for external stacks)
 		const composeResult = await getStackComposeFile(stackName, envId);
 
@@ -2956,6 +3069,16 @@ export async function removeStack(
 			);
 			if (!downResult.success && !force) {
 				return downResult;
+			}
+			if (!downResult.success && force) {
+				// Forced past a failed down: containers get cleaned up below, but `down`
+				// never reached volume removal, so volumes (if the caller asked to remove
+				// them) may be left behind. Surface this rather than report a clean success.
+				const detail = (downResult.error || downResult.output || '').trim();
+				downWarning = removeVolumes
+					? `docker compose down failed, so volumes may not have been removed${detail ? `: ${detail}` : ''}`
+					: `docker compose down failed during removal${detail ? `: ${detail}` : ''}`;
+				console.warn(`[Stack:${stackName}] ${downWarning}`);
 			}
 
 			// Remove any dynamically-spawned child containers not handled by compose
@@ -3107,20 +3230,21 @@ export async function removeStack(
 			cleanupErrors.push(`env vars: ${err.message}`);
 		}
 
-		// If git stack, clean up git stack record. The DB record always goes (the stack is
-		// gone); the cloned repo FILES on disk go only when deleteFiles is set.
+		// If git stack, clean up the git stack record and its clone. The clone is Dockhand's
+		// own copy of the repository, not the stack's files, so it goes with the record;
+		// a new stack with the same name must not inherit its history.
 		try {
 			const gitStack = await getGitStackByName(stackName, envId);
 			if (gitStack) {
 				await deleteGitStack(gitStack.id);
-				if (deleteFiles) await deleteGitStackFiles(gitStack.id, gitStack.stackName, gitStack.environmentId);
+				await deleteGitStackFiles(gitStack.id, gitStack.stackName, gitStack.environmentId);
 			}
 			// Also cleanup any orphaned git stacks with NULL environment_id for this stack name
 			if (envId !== undefined && envId !== null) {
 				const orphanedGitStack = await getGitStackByName(stackName, null);
 				if (orphanedGitStack) {
 					await deleteGitStack(orphanedGitStack.id);
-					if (deleteFiles) await deleteGitStackFiles(orphanedGitStack.id, orphanedGitStack.stackName, orphanedGitStack.environmentId);
+					await deleteGitStackFiles(orphanedGitStack.id, orphanedGitStack.stackName, orphanedGitStack.environmentId);
 				}
 			}
 		} catch (err: any) {
@@ -3141,7 +3265,7 @@ export async function removeStack(
 			? `Stack "${stackName}" removed with cleanup warnings: ${cleanupErrors.join('; ')}`
 			: `Stack "${stackName}" removed successfully`;
 
-		return { success: true, output };
+		return { success: true, output, warning: downWarning };
 	});
 }
 
@@ -3301,10 +3425,18 @@ export async function deployStack(options: DeployStackOptions): Promise<StackOpe
 				console.log(`${logPrefix} Actual env path will be:`, actualEnvPath);
 			}
 
-			// Read all files for Hawser deployments
-			({ files: stackFiles, modes: stackFileModes, skipped: stackFilesSkipped } = await readDirFilesAsMap(sourceDir));
-			console.log(`${logPrefix} Read ${Object.keys(stackFiles).length} files from source directory`);
-			console.log(`${logPrefix} Files:`, Object.keys(stackFiles).join(', '));
+			// Only a Hawser agent needs the tree in memory; a local deploy runs from the copy on
+			// disk and needs just the source .env for variable resolution below.
+			if (envId && isHawserConnection(await getEnvironment(envId))) {
+				({ files: stackFiles, modes: stackFileModes, skipped: stackFilesSkipped } = await readDirFilesAsMap(sourceDir));
+				console.log(`${logPrefix} Read ${Object.keys(stackFiles).length} files from source directory`);
+				console.log(`${logPrefix} Files:`, Object.keys(stackFiles).join(', '));
+			} else {
+				const sourceEnv = join(sourceDir, '.env');
+				if (existsSync(sourceEnv) && lstatSync(sourceEnv).isFile()) {
+					stackFiles = { '.env': readFileSync(sourceEnv, 'utf-8') };
+				}
+			}
 
 			// Copy git source files to stack directory (overlay, not replace).
 			// Do NOT rmSync first — relative volume mounts (e.g., ./data) live here
@@ -3427,8 +3559,7 @@ export async function deployStack(options: DeployStackOptions): Promise<StackOpe
 		}
 
 		console.log(`${logPrefix} Compose content length:`, compose.length, 'chars');
-		console.log(`${logPrefix} Compose content (full):`);
-		console.log(compose);
+		console.debug(`${logPrefix} Compose content (full):\n${compose}`);
 
 		// Fetch overrides and secrets from DB
 		const initialDbNonSecretVars = await getNonSecretEnvVarsAsRecord(name, envId);
@@ -3436,10 +3567,8 @@ export async function deployStack(options: DeployStackOptions): Promise<StackOpe
 
 		// A Git stack's configured env file is not necessarily the .env read above: a
 		// repo can carry both, and only the configured one may be SOPS-encrypted.
-		// Only a file inside the stack directory: one outside it (an env file path above
-		// the compose directory) was never copied from the repository.
 		let configuredEnvFileContent: string | undefined;
-		if (sourceDir && envFileName && !envFileName.startsWith('..') && actualEnvPath && existsSync(actualEnvPath)) {
+		if (sourceDir && envFileName && actualEnvPath && existsSync(actualEnvPath)) {
 			try {
 				configuredEnvFileContent = readFileSync(actualEnvPath, 'utf-8');
 			} catch (err) {
@@ -3496,18 +3625,22 @@ export async function deployStack(options: DeployStackOptions): Promise<StackOpe
 		console.log(`${logPrefix} Deploy plan: ${deployPlan(build, build && pullBase, noBuildCache, pullPolicy)}`);
 		console.log(`${logPrefix} Calling executeComposeCommand...`);
 		// `--no-cache` and `--pull` are `build` flags that `up` lacks, so either one builds in its own step.
+		// A step the registry rate-limits (GHCR throttles when many stacks pull at once) is
+		// retried with the update check's waits instead of failing the deploy.
+		const retryRateLimited = <T extends StackOperationResult>(operation: string, step: () => Promise<T>) =>
+			withComposeRateLimitRetry(step, { log: warn, label: `stack ${name} (${operation})` });
 		const result = runsSeparateBuild(build, pullBase, noBuildCache)
 			? await pullBuildThenUp(
 					pullPolicy,
 					// The Hawser agent's up has no --no-build and its pull takes no flags.
 					(operation, opts) =>
-						executeComposeCommand(operation, stepOptions(cmdOptions, opts), compose, composeEnvVars, secretVars, onLine),
+						retryRateLimited(operation, () => executeComposeCommand(operation, stepOptions(cmdOptions, opts), compose, composeEnvVars, secretVars, onLine)),
 					warn
 				)
 			: await pullThenUp(
 					pullPolicy,
 					(operation, upPullPolicy) =>
-						executeComposeCommand(operation, { ...cmdOptions, pullPolicy: upPullPolicy }, compose, composeEnvVars, secretVars, onLine),
+						retryRateLimited(operation, () => executeComposeCommand(operation, { ...cmdOptions, pullPolicy: upPullPolicy }, compose, composeEnvVars, secretVars, onLine)),
 					warn
 				);
 		// F4 fix: `secretVars` here is POST-resolveProviderEnvVars (line ~3059 above) --
@@ -4021,6 +4154,15 @@ async function resolveProviderEnvVars(
 	return { dbNonSecretVars, secretVars, injectedProviderKeys: injectedProviderKeys() };
 }
 
+/** A git stack's configured env file inside its stack directory, when it is there. */
+async function gitStackEnvFileOnDisk(stackName: string, envId?: number | null): Promise<string | null> {
+	const source = await getStackSource(stackName, envId ?? undefined);
+	const rel = source?.gitStack ? gitStackEnvFileRelPath(source.gitStack) : null;
+	if (!rel) return null;
+	const path = join(await getStackDir(stackName, envId), rel);
+	return existsSync(path) ? path : null;
+}
+
 /**
  * A Git stack's configured env file (possibly SOPS-encrypted) as a deploy copied it
  * into `stackDir`, for the paths that otherwise only read the .env beside the
@@ -4113,7 +4255,7 @@ async function applyProviderSecretsToComposeResult(
 	if (!result.success || !result.secretVars || !result.nonSecretVars) return;
 
 	const resolved = await resolveProviderVarsBestEffort(
-		stackName, envId, result.nonSecretVars, result.secretVars, result.envPath, logPrefix, bestEffort
+		stackName, envId, result.nonSecretVars, result.secretVars, result.dotEnvPath ?? result.envPath, logPrefix, bestEffort
 	);
 	result.nonSecretVars = resolved.nonSecretVars;
 	result.secretVars = resolved.secretVars;

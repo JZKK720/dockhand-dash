@@ -14,9 +14,11 @@ import {
 } from '../../src/lib/shared/sftp-repository';
 import { validateRepositoryForSave } from '../../src/lib/server/backups/helpers';
 import {
+	applyNssWrapperForSftp,
 	buildSftpCredentialEntries,
 	buildSftpResticOptionArgs,
 	classifySftpKeygenExecutionError,
+	extractKeygenReason,
 	normalizeSftpPrivateKey,
 	SFTP_HELPER_KNOWN_HOSTS_FILE,
 	SFTP_HELPER_PRIVATE_KEY_FILE,
@@ -192,21 +194,70 @@ describe('SFTP credential validation and edit semantics', () => {
 		assert.equal(written[0], PRIVATE_KEY);
 		assert.equal(normalizeSftpPrivateKey(crlfWithoutFinalNewline), PRIVATE_KEY);
 
+		const logs: string[] = [];
 		assert.match(
-			validateSftpPrivateKey('-----BEGIN OPENSSH PRIVATE KEY-----\ninvalid\n-----END OPENSSH PRIVATE KEY-----', record, rejects) ?? '',
+			validateSftpPrivateKey('-----BEGIN OPENSSH PRIVATE KEY-----\ninvalid\n-----END OPENSSH PRIVATE KEY-----', record, rejects, (m) => logs.push(m)) ?? '',
 			/invalid or unsupported/
 		);
+		// The raw ssh-keygen output is logged server-side so the real reason is visible even
+		// though the client message is sanitized (closes the "nothing in the logs" gap).
+		assert.ok(logs.some((l) => l.includes('ssh-keygen rejected') && l.includes('invalid format')));
+	});
+
+	// ssh-keygen writes `Load key "<path>": <reason>`. The user sees <reason> so they can
+	// act on it, but never the server-side temp path embedded in the line.
+	it('surfaces the ssh-keygen reason without the temp-file path', () => {
+		assert.equal(
+			extractKeygenReason('Load key "/tmp/dockhand-sftp-key-abc/id": invalid format'),
+			'invalid format'
+		);
+		// Last meaningful line wins; warnings above it are ignored.
+		assert.equal(
+			extractKeygenReason('some warning\nLoad key "/tmp/x/id": error in libcrypto\n'),
+			'error in libcrypto'
+		);
+		// A line that is not the ssh-keygen shape is dropped, so no path can leak through.
+		assert.equal(extractKeygenReason('Permissions 0644 for /tmp/x/id are too open.'), null);
+		assert.equal(extractKeygenReason(''), null);
+
+		// Fallback: ssh-keygen sometimes prints the reason WITHOUT the `Load key` prefix
+		// (e.g. a bare libcrypto line). A known, path-free reason is still surfaced.
+		assert.equal(extractKeygenReason('error in libcrypto'), 'error in libcrypto');
+		// But a standalone line carrying a path is never surfaced.
+		assert.equal(extractKeygenReason('error in libcrypto reading /tmp/x/id'), null);
+
+		const noop = () => {};
+		const rejectsWithPath = () => ({
+			status: 255,
+			stderr: 'Load key "/tmp/dockhand-sftp-key-abc/id": invalid format',
+		});
+		const message = validateSftpPrivateKey(
+			'-----BEGIN OPENSSH PRIVATE KEY-----\ninvalid\n-----END OPENSSH PRIVATE KEY-----',
+			writeFileSync,
+			rejectsWithPath,
+			noop
+		) ?? '';
+		assert.match(message, /invalid or unsupported by OpenSSH: invalid format/);
+		assert.doesNotMatch(message, /tmp|dockhand-sftp-key/);
 	});
 
 	it('reports a passphrase-protected key distinctly', () => {
+		const noop = () => {};
 		const passphrase = () => ({ status: 255, stderr: 'Load key: incorrect passphrase supplied' });
-		assert.match(validateSftpPrivateKey(PRIVATE_KEY, writeFileSync, passphrase) ?? '', /must not be passphrase-protected/);
+		assert.match(validateSftpPrivateKey(PRIVATE_KEY, writeFileSync, passphrase, noop) ?? '', /must not be passphrase-protected/);
 	});
 
 	it('distinguishes ssh-keygen timeout, missing binary, and other execution failures', () => {
 		assert.match(classifySftpKeygenExecutionError(Object.assign(new Error(), { code: 'ETIMEDOUT' })), /timed out/);
 		assert.match(classifySftpKeygenExecutionError(Object.assign(new Error(), { code: 'ENOENT' })), /unavailable/);
 		assert.match(classifySftpKeygenExecutionError(Object.assign(new Error(), { code: 'EACCES' })), /could not be validated/);
+	});
+
+	it('logs the raw error when ssh-keygen cannot run at all', () => {
+		const logs: string[] = [];
+		const cannotRun = () => ({ error: Object.assign(new Error('spawnSync ssh-keygen ENOENT'), { code: 'ENOENT' }) });
+		assert.match(validateSftpPrivateKey(PRIVATE_KEY, writeFileSync, cannotRun, (m) => logs.push(m)) ?? '', /unavailable/);
+		assert.ok(logs.some((l) => l.includes('could not run ssh-keygen') && l.includes('ENOENT')));
 	});
 
 	it('removes the validation directory when writing the key fails', () => {
@@ -332,6 +383,59 @@ describe('SFTP runtime credential materialization', () => {
 	});
 });
 
+// restic spawns `ssh` for the sftp backend, which aborts with "No user exists for uid X"
+// when the host process UID has no /etc/passwd entry (TrueNAS apps run as UID 568).
+// buildResticEnv drops LD_PRELOAD from its allowlist, so the libnss_wrapper shim has to be
+// re-applied to a LOCAL restic run's env - but only for SFTP (no other backend forks ssh).
+describe('the SFTP ssh-subprocess passwd shim', () => {
+	const WRAP = { LD_PRELOAD: '/usr/lib/libnss_wrapper.so', NSS_WRAPPER_PASSWD: '/tmp/p', NSS_WRAPPER_GROUP: '/tmp/g' };
+	// Stands in for applyNssWrapperEnv: records that it ran and merges the shim vars.
+	const makeApply = (calls: number[]) => (env: Record<string, string>) => {
+		calls.push(1);
+		return { ...env, ...WRAP };
+	};
+
+	it('applies the shim to a local SFTP run so the ssh it spawns can resolve the UID', () => {
+		const calls: number[] = [];
+		const out = applyNssWrapperForSftp(REPOSITORY, { PATH: '/usr/bin', RESTIC_REPOSITORY: REPOSITORY }, makeApply(calls));
+		assert.equal(calls.length, 1);
+		assert.equal(out.LD_PRELOAD, WRAP.LD_PRELOAD);
+		assert.equal(out.NSS_WRAPPER_PASSWD, WRAP.NSS_WRAPPER_PASSWD);
+		assert.equal(out.NSS_WRAPPER_GROUP, WRAP.NSS_WRAPPER_GROUP);
+		assert.equal(out.PATH, '/usr/bin');
+	});
+
+	it('also matches the restic traditional SFTP syntax (no scheme slashes)', () => {
+		const calls: number[] = [];
+		applyNssWrapperForSftp('sftp:backup@host:/srv/restic', { PATH: '/usr/bin' }, makeApply(calls));
+		assert.equal(calls.length, 1);
+	});
+
+	// No other backend forks ssh, so the shim (and its LD_PRELOAD) must not touch their env.
+	it('never runs for a non-SFTP backend', () => {
+		for (const repo of [
+			's3:https://s3.example.com/bucket',
+			'b2:bucket:/restic',
+			'/var/lib/dockhand/local-repo',
+			'rest:https://restic.example.com/',
+		]) {
+			const calls: number[] = [];
+			const out = applyNssWrapperForSftp(repo, { PATH: '/usr/bin' }, makeApply(calls));
+			assert.equal(calls.length, 0, `${repo} must not invoke the shim`);
+			assert.equal('LD_PRELOAD' in out, false, `${repo} env must stay free of LD_PRELOAD`);
+		}
+	});
+
+	// With the real applyNssWrapperEnv the test image resolves its own UID, so the shim is a
+	// no-op: the env must pass through unchanged, never crash, for an SFTP repo on a normal host.
+	it('passes the env through unchanged when the UID already resolves (default apply)', () => {
+		const env = { PATH: '/usr/bin', RESTIC_REPOSITORY: REPOSITORY };
+		const out = applyNssWrapperForSftp(REPOSITORY, { ...env });
+		assert.equal(out.PATH, '/usr/bin');
+		assert.equal(out.RESTIC_REPOSITORY, REPOSITORY);
+	});
+});
+
 describe('SFTP secret persistence and response surfaces', () => {
 	it('allows extensionless OpenSSH key and known_hosts files in the upload picker', () => {
 		const modalSource = readFileSync(join(root, 'src/routes/settings/backups/DestinationModal.svelte'), 'utf8');
@@ -420,8 +524,9 @@ describe('the empty-private-key contract', () => {
 	it('validation rejects an empty key, so callers must not pass one', () => {
 		// ssh-keygen refuses an empty file; injected, since the test image has no OpenSSH.
 		const rejects = () => ({ status: 255, stderr: 'invalid format' });
-		assert.match(validateSftpPrivateKey('', writeFileSync, rejects) ?? '', /invalid or unsupported/);
-		assert.match(validateSftpPrivateKey('   ', writeFileSync, rejects) ?? '', /invalid or unsupported/);
+		const noop = () => {};
+		assert.match(validateSftpPrivateKey('', writeFileSync, rejects, noop) ?? '', /invalid or unsupported/);
+		assert.match(validateSftpPrivateKey('   ', writeFileSync, rejects, noop) ?? '', /invalid or unsupported/);
 	});
 
 	// All three routes that accept the field gate on `.trim()` before validating. The

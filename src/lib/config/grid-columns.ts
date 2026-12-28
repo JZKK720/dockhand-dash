@@ -34,6 +34,8 @@ export const containerColumns: ColumnConfig[] = [
 	{ id: 'autoUpdate', label: 'Auto-update', width: 95, minWidth: 70 },
 	{ id: 'cooldown', label: 'Cooldown', width: 85, minWidth: 60, align: 'right', defaultVisible: false },
 	{ id: 'stack', label: 'Stack', sortable: true, sortField: 'stack', width: 100, minWidth: 60 },
+	// Shown only while several environments are on screen (the page passes showColumns).
+	{ id: 'environment', label: 'Environment', sortable: true, sortField: 'environment', width: 110, minWidth: 70, defaultVisible: false },
 	{ id: 'actions', label: '', fixed: 'end', width: 200, minWidth: 150, resizable: true }
 ];
 
@@ -45,6 +47,8 @@ export const imageColumns: ColumnConfig[] = [
 	{ id: 'tags', label: 'Tags', sortable: true, sortField: 'tags', width: 80, minWidth: 50 },
 	{ id: 'size', label: 'Size', sortable: true, sortField: 'size', width: 80, minWidth: 60 },
 	{ id: 'updated', label: 'Updated', sortable: true, sortField: 'created', width: 140, minWidth: 100 },
+	// Shown only while several environments are on screen (the page passes showColumns).
+	{ id: 'environment', label: 'Environment', sortable: true, sortField: 'environment', width: 140, minWidth: 90, defaultVisible: false },
 	{ id: 'actions', label: '', fixed: 'end', width: 120, minWidth: 80, resizable: true }
 ];
 
@@ -54,6 +58,9 @@ export const imageTagColumns: ColumnConfig[] = [
 	{ id: 'id', label: 'ID', width: 120, minWidth: 80 },
 	{ id: 'size', label: 'Size', width: 80, minWidth: 60 },
 	{ id: 'created', label: 'Created', width: 140, minWidth: 100 },
+	// Docker Hardened Image status + end-of-life date; blank for non-hardened tags.
+	{ id: 'dhi', label: 'Hardened', width: 120, minWidth: 90 },
+	{ id: 'dhiEol', label: 'Support ends', width: 130, minWidth: 100 },
 	{ id: 'used', label: 'Used by', width: 100, minWidth: 70 },
 	{ id: 'actions', label: '', fixed: 'end', width: 200, minWidth: 120, resizable: true }
 ];
@@ -67,6 +74,8 @@ export const networkColumns: ColumnConfig[] = [
 	{ id: 'subnet', label: 'Subnet', sortable: true, sortField: 'subnet', width: 160, minWidth: 100 },
 	{ id: 'gateway', label: 'Gateway', sortable: true, sortField: 'gateway', width: 140, minWidth: 100 },
 	{ id: 'containers', label: 'Containers', sortable: true, sortField: 'containers', width: 100, minWidth: 70 },
+	// Shown only while several environments are on screen (the page passes showColumns).
+	{ id: 'environment', label: 'Environment', sortable: true, sortField: 'environment', width: 140, minWidth: 90, defaultVisible: false },
 	{ id: 'actions', label: '', fixed: 'end', width: 160, minWidth: 120, resizable: true }
 ];
 
@@ -89,6 +98,8 @@ export const stackColumns: ColumnConfig[] = [
 	{ id: 'diskIO', label: 'Disk I/O', width: 100, minWidth: 70, align: 'right', sortable: true, sortCycle: DISK_IO_SORT_CYCLE },
 	{ id: 'networks', label: 'Networks', width: 80, minWidth: 60 },
 	{ id: 'volumes', label: 'Volumes', width: 80, minWidth: 60 },
+	// Shown only while several environments are on screen (the page passes showColumns).
+	{ id: 'environment', label: 'Environment', sortable: true, sortField: 'environment', width: 140, minWidth: 90, defaultVisible: false },
 	{ id: 'actions', label: '', fixed: 'end', width: 180, minWidth: 140, resizable: true }
 ];
 
@@ -102,6 +113,8 @@ export const volumeColumns: ColumnConfig[] = [
 	{ id: 'stack', label: 'Stack', sortable: true, sortField: 'stack', width: 120, minWidth: 80 },
 	{ id: 'usedBy', label: 'Used by', width: 150, minWidth: 80 },
 	{ id: 'created', label: 'Created', sortable: true, sortField: 'created', width: 160, minWidth: 120 },
+	// Shown only while several environments are on screen (the page passes showColumns).
+	{ id: 'environment', label: 'Environment', sortable: true, sortField: 'environment', width: 140, minWidth: 90, defaultVisible: false },
 	{ id: 'actions', label: '', fixed: 'end', width: 160, minWidth: 120, resizable: true }
 ];
 
@@ -198,6 +211,9 @@ export const backupDestinationColumns: ColumnConfig[] = [
 
 // Vulnerabilities dashboard grid columns
 export const vulnerabilityColumns: ColumnConfig[] = [
+	// Shown only in the multi-environment view (the page passes showColumns); not sortable,
+	// since the vuln grid sorts server-side and findings merge across environments.
+	{ id: 'environment', label: 'Environment', width: 140, minWidth: 90, defaultVisible: false },
 	{ id: 'cve', label: 'CVE', sortable: true, sortField: 'cve', width: 160, minWidth: 110 },
 	{ id: 'package', label: 'Package', sortable: true, sortField: 'package', width: 160, minWidth: 100 },
 	{ id: 'severity', label: 'Severity', sortable: true, sortField: 'severity', width: 110, minWidth: 90, noTruncate: true },
@@ -225,6 +241,17 @@ export const deployColumns: ColumnConfig[] = [
 ];
 
 // Map of grid ID to column definitions
+// Docker Hardened Images catalog grid (the DHI browser in the Registry view).
+export const dhiCatalogColumns: ColumnConfig[] = [
+	{ id: 'expand', label: '', fixed: 'start', width: 24, resizable: false },
+	{ id: 'image', label: 'Image', sortable: true, sortField: 'name', width: 340, minWidth: 110 },
+	{ id: 'description', label: 'Description', width: 300, minWidth: 160, grow: true },
+	{ id: 'fips', label: 'FIPS', sortable: true, sortField: 'fips', width: 70, minWidth: 56, align: 'center' },
+	{ id: 'stig', label: 'STIG', sortable: true, sortField: 'stig', width: 70, minWidth: 56, align: 'center' },
+	{ id: 'els', label: 'ELS', sortable: true, sortField: 'els', width: 70, minWidth: 56, align: 'center' },
+	{ id: 'pulls', label: 'Pulls', sortable: true, sortField: 'pulls', width: 90, minWidth: 70, align: 'right' }
+];
+
 export const gridColumnConfigs: Record<GridId, ColumnConfig[]> = {
 	containers: containerColumns,
 	images: imageColumns,
@@ -240,7 +267,8 @@ export const gridColumnConfigs: Record<GridId, ColumnConfig[]> = {
 	backups: backupColumns,
 	repoSnapshots: repoSnapshotColumns,
 	vulnerabilities: vulnerabilityColumns,
-	deploys: deployColumns
+	deploys: deployColumns,
+	dhiCatalog: dhiCatalogColumns
 };
 
 // Get configurable columns (not fixed)
@@ -269,4 +297,25 @@ export function getDefaultColumnPreferences(gridId: GridId): { id: string; visib
 // Get all column configs (fixed + configurable in order)
 export function getAllColumnConfigs(gridId: GridId): ColumnConfig[] {
 	return gridColumnConfigs[gridId];
+}
+
+/**
+ * Resolve the rendered column order from the saved layout and the page's forced
+ * show/hide lists. A force-shown column is always placed just after the first column
+ * and dropped from any saved position, so the page owns its placement and it never also
+ * appears where the preferences put it (the duplicate/trailing Environment column bug in
+ * the multi-environment views). `has` reports whether a column id exists in the grid config.
+ */
+export function resolveOrderedColumns(
+	layoutColumns: string[],
+	showColumns: string[],
+	hideColumns: string[],
+	has: (id: string) => boolean
+): string[] {
+	if (!showColumns.length && !hideColumns.length) return layoutColumns;
+	const cols = layoutColumns.filter((id) => !hideColumns.includes(id) && !showColumns.includes(id));
+	for (const id of showColumns) {
+		if (has(id)) cols.splice(Math.min(1, cols.length), 0, id);
+	}
+	return cols;
 }

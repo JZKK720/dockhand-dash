@@ -7,7 +7,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
-import { shouldDeployGitStack, shouldForceRecreateGitStack, gitDeployDecision, isDeployFailure, DEPLOY_FAILURE_PREFIX, isConcurrentSyncSkip } from '../src/lib/server/git-deploy-policy';
+import { shouldDeployGitStack, shouldForceRecreateGitStack, gitDeployDecision, isDeployFailure, DEPLOY_FAILURE_PREFIX, isConcurrentSyncSkip, deployButtonRecreates } from '../src/lib/utils/git-deploy-policy';
 
 describe('shouldDeployGitStack', () => {
 	test('deploys on a real git change', () => {
@@ -142,11 +142,33 @@ describe('isConcurrentSyncSkip', () => {
 	test('a real sync failure is not a concurrent skip', () => {
 		expect(isConcurrentSyncSkip('Git clone failed: Permission denied (publickey)')).toBe(false);
 		expect(isConcurrentSyncSkip('Repository not found')).toBe(false);
+		expect(isConcurrentSyncSkip('Repository not synced - deploy the stack first')).toBe(false);
 	});
 
 	test('a missing error is not a concurrent skip', () => {
 		expect(isConcurrentSyncSkip(undefined)).toBe(false);
 		expect(isConcurrentSyncSkip(null)).toBe(false);
 		expect(isConcurrentSyncSkip('')).toBe(false);
+	});
+});
+
+describe('deployButtonRecreates (what the Deploy confirm dialog promises)', () => {
+	test('Force redeployment recreates the containers', () => {
+		expect(deployButtonRecreates({ forceRedeploy: true, syncStatus: 'synced', syncError: null })).toBe(true);
+	});
+	test('a retry after a failed deploy recreates the containers', () => {
+		expect(deployButtonRecreates({ forceRedeploy: false, syncStatus: 'error', syncError: `${DEPLOY_FAILURE_PREFIX}compose up exited 1` })).toBe(true);
+	});
+	test('a stack in sync, a failed clone and a stored row without the fields only restart what changed', () => {
+		expect(deployButtonRecreates({ forceRedeploy: false, syncStatus: 'synced', syncError: null })).toBe(false);
+		expect(deployButtonRecreates({ forceRedeploy: false, syncStatus: 'error', syncError: 'Git clone failed: unreachable' })).toBe(false);
+		expect(deployButtonRecreates({ forceRedeploy: null, syncStatus: null, syncError: null })).toBe(false);
+		expect(deployButtonRecreates({})).toBe(false);
+	});
+	test('agrees with the server rule for every combination', () => {
+		for (const forceRedeploy of [true, false]) for (const failed of [true, false]) {
+			const row = { forceRedeploy, syncStatus: failed ? 'error' : 'synced', syncError: failed ? `${DEPLOY_FAILURE_PREFIX}x` : null };
+			expect(deployButtonRecreates(row)).toBe(shouldForceRecreateGitStack({ forceRedeploy, lastDeployFailed: failed }));
+		}
 	});
 });

@@ -13,6 +13,7 @@
 	import { themeStore } from '$lib/stores/theme';
 	import { getEditorThemeExtension } from '$lib/utils/editor-theme-extensions';
 	import { gutterBackgroundFor } from '$lib/utils/gutter-contrast';
+	import { REF_START, BARE_REF_START } from '$lib/utils/compose-var-ref';
 	import { get } from 'svelte/store';
 	import { shell } from '@codemirror/legacy-modes/mode/shell';
 	import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile';
@@ -205,6 +206,7 @@
 	import { xml } from '@codemirror/lang-xml';
 	import { sql } from '@codemirror/lang-sql';
 	import { m } from '$lib/paraglide/messages.js';
+	import { buildLintGutter, buildLintDecorations, lintTheme, type LintMarker } from '$lib/utils/lint-markers';
 
 	export interface VariableMarker {
 		name: string;
@@ -214,13 +216,7 @@
 		defaultValue?: string; // The default value from compose syntax (e.g., ${VAR:-default})
 	}
 
-	/** A Compose Validate finding placed on a source line (IDE-style lint marker). */
-	export interface LintMarker {
-		line: number; // 1-based
-		severity: 'error' | 'warn' | 'info';
-		ruleId: string;
-		message: string;
-	}
+	export type { LintMarker } from '$lib/utils/lint-markers';
 
 	interface Props {
 		value: string;
@@ -348,15 +344,15 @@
 		for (const marker of markers) {
 			// Find all occurrences of this variable in the text
 			// Match ${VAR_NAME} or ${VAR_NAME:-...} or $VAR_NAME patterns
-			// Use negative lookbehind (?<!\$) to skip escaped $$ (Docker Compose escape syntax)
+			// REF_START skips an escaped `$${` but not a reference after whole `$$` pairs
 			const patterns = [
-				{ regex: new RegExp(`(?<!\\$)\\$\\{${marker.name}\\}`, 'g'), hasDefault: false },
-				{ regex: new RegExp(`(?<!\\$)\\$\\{${marker.name}:-([^}]*)\\}`, 'g'), hasDefault: true },
-				{ regex: new RegExp(`(?<!\\$)\\$\\{${marker.name}-([^}]*)\\}`, 'g'), hasDefault: true },
-				{ regex: new RegExp(`(?<!\\$)\\$\\{${marker.name}:\\?[^}]*\\}`, 'g'), hasDefault: false },
-				{ regex: new RegExp(`(?<!\\$)\\$\\{${marker.name}\\?[^}]*\\}`, 'g'), hasDefault: false },
-				{ regex: new RegExp(`(?<!\\$)\\$\\{${marker.name}:\\+[^}]*\\}`, 'g'), hasDefault: false },
-				{ regex: new RegExp(`(?<!\\$)\\$\\{${marker.name}\\+[^}]*\\}`, 'g'), hasDefault: false },
+				{ regex: new RegExp(`${REF_START}\\{${marker.name}\\}`, 'g'), hasDefault: false },
+				{ regex: new RegExp(`${REF_START}\\{${marker.name}:-([^}]*)\\}`, 'g'), hasDefault: true },
+				{ regex: new RegExp(`${REF_START}\\{${marker.name}-([^}]*)\\}`, 'g'), hasDefault: true },
+				{ regex: new RegExp(`${REF_START}\\{${marker.name}:\\?[^}]*\\}`, 'g'), hasDefault: false },
+				{ regex: new RegExp(`${REF_START}\\{${marker.name}\\?[^}]*\\}`, 'g'), hasDefault: false },
+				{ regex: new RegExp(`${REF_START}\\{${marker.name}:\\+[^}]*\\}`, 'g'), hasDefault: false },
+				{ regex: new RegExp(`${REF_START}\\{${marker.name}\\+[^}]*\\}`, 'g'), hasDefault: false },
 			];
 
 			for (const { regex, hasDefault } of patterns) {
@@ -433,16 +429,16 @@
 			// Check if this line contains any of our marked variables
 			for (const marker of markers) {
 				// Match ${VAR_NAME} or ${VAR_NAME:-...} patterns
-				// Use regex with negative lookbehind to skip escaped $$ (Docker Compose escape syntax)
+				// REF_START skips an escaped `$${` but not a reference after whole `$$` pairs
 				const varPatterns = [
-					new RegExp(`(?<!\\$)\\$\\{${marker.name}\\}`),
-					new RegExp(`(?<!\\$)\\$\\{${marker.name}:-`),
-					new RegExp(`(?<!\\$)\\$\\{${marker.name}-`),
-					new RegExp(`(?<!\\$)\\$\\{${marker.name}:\\?`),
-					new RegExp(`(?<!\\$)\\$\\{${marker.name}\\?`),
-					new RegExp(`(?<!\\$)\\$\\{${marker.name}:\\+`),
-					new RegExp(`(?<!\\$)\\$\\{${marker.name}\\+`),
-					new RegExp(`(?<![A-Za-z0-9\\$])\\$${marker.name}(?![a-zA-Z0-9_])`)
+					new RegExp(`${REF_START}\\{${marker.name}\\}`),
+					new RegExp(`${REF_START}\\{${marker.name}:-`),
+					new RegExp(`${REF_START}\\{${marker.name}-`),
+					new RegExp(`${REF_START}\\{${marker.name}:\\?`),
+					new RegExp(`${REF_START}\\{${marker.name}\\?`),
+					new RegExp(`${REF_START}\\{${marker.name}:\\+`),
+					new RegExp(`${REF_START}\\{${marker.name}\\+`),
+					new RegExp(`${BARE_REF_START}${marker.name}(?![a-zA-Z0-9_])`)
 				];
 
 				const hasVariable = varPatterns.some(p => p.test(line));
@@ -538,47 +534,6 @@
 	let onLintClickRef: ((line: number) => void) | undefined = onLintClick;
 	$effect(() => { onLintClickRef = onLintClick; });
 
-	// Inner SVG paths for the lucide icons used on the gutter (circle-x / triangle-alert
-	// / info). Rendered inline because a CodeMirror GutterMarker can't mount a Svelte
-	// component; currentColor follows the severity class colour.
-	const LINT_ICON_SVG = {
-		error: '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>',
-		warn: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
-		info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>'
-	} as const;
-
-	class LintGutterMarker extends GutterMarker {
-		severity: 'error' | 'warn' | 'info';
-		line: number;
-		tooltip: string;
-		constructor(severity: 'error' | 'warn' | 'info', line: number, tooltip: string) {
-			super();
-			this.severity = severity;
-			this.line = line;
-			this.tooltip = tooltip;
-		}
-		// Let CodeMirror reuse the DOM when the marker is unchanged, so an unrelated
-		// keystroke doesn't rebuild the gutter icons.
-		eq(other: LintGutterMarker) {
-			return (
-				this.severity === other.severity && this.line === other.line && this.tooltip === other.tooltip
-			);
-		}
-		toDOM() {
-			const el = document.createElement('span');
-			el.className = `cm-lint-marker cm-lint-${this.severity}`;
-			// The native title shows the actual finding(s) on hover (click for full details).
-			el.title = this.tooltip;
-			el.setAttribute('role', 'button');
-			el.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">${LINT_ICON_SVG[this.severity]}</svg>`;
-			el.addEventListener('mousedown', (e) => {
-				e.preventDefault();
-				e.stopPropagation();
-				onLintClickRef?.(this.line);
-			});
-			return el;
-		}
-	}
 
 	const updateLintEffect = StateEffect.define<LintMarker[]>();
 	const currentLintField = StateField.define<LintMarker[]>({
@@ -589,53 +544,12 @@
 		}
 	});
 
-	// Highest severity per line drives both the gutter icon and the underline colour.
-	function worstBySeverityPerLine(markers: LintMarker[]): Map<number, 'error' | 'warn' | 'info'> {
-		const rank = { error: 0, warn: 1, info: 2 } as const;
-		const m = new Map<number, 'error' | 'warn' | 'info'>();
-		for (const f of markers) {
-			const prev = m.get(f.line);
-			if (!prev || rank[f.severity] < rank[prev]) m.set(f.line, f.severity);
-		}
-		return m;
-	}
-
-	// All finding messages on a line, for the hover tooltip.
-	function messagesForLine(markers: LintMarker[], line: number): string {
-		const msgs = markers.filter((m) => m.line === line).map((m) => m.message);
-		return msgs.join('\n');
-	}
-
-	function buildLintGutter(doc: any, markers: LintMarker[]): RangeSet<GutterMarker> {
-		const worst = worstBySeverityPerLine(markers);
-		const builder: { from: number; marker: GutterMarker }[] = [];
-		for (const [line, sev] of worst) {
-			if (line < 1 || line > doc.lines) continue;
-			builder.push({ from: doc.line(line).from, marker: new LintGutterMarker(sev, line, messagesForLine(markers, line)) });
-		}
-		builder.sort((a, b) => a.from - b.from);
-		return RangeSet.of(builder.map((b) => b.marker.range(b.from)), true);
-	}
-
-	function buildLintDecorations(doc: any, markers: LintMarker[]): DecorationSet {
-		const worst = worstBySeverityPerLine(markers);
-		const decos: { from: number; deco: Decoration }[] = [];
-		for (const [line, sev] of worst) {
-			if (line < 1 || line > doc.lines) continue;
-			decos.push({
-				from: doc.line(line).from,
-				deco: Decoration.line({ class: `cm-lint-line cm-lint-line-${sev}` })
-			});
-		}
-		decos.sort((a, b) => a.from - b.from);
-		return Decoration.set(decos.map((d) => d.deco.range(d.from)), true);
-	}
 
 	const lintGutterField = StateField.define<RangeSet<GutterMarker>>({
-		create: (state) => buildLintGutter(state.doc, lintMarkers),
+		create: (state) => buildLintGutter(state.doc, lintMarkers, (line) => onLintClickRef?.(line)),
 		update(v, tr) {
-			for (const e of tr.effects) if (e.is(updateLintEffect)) return buildLintGutter(tr.state.doc, e.value);
-			return tr.docChanged ? buildLintGutter(tr.state.doc, tr.state.field(currentLintField)) : v;
+			for (const e of tr.effects) if (e.is(updateLintEffect)) return buildLintGutter(tr.state.doc, e.value, (line) => onLintClickRef?.(line));
+			return tr.docChanged ? buildLintGutter(tr.state.doc, tr.state.field(currentLintField), (line) => onLintClickRef?.(line)) : v;
 		}
 	});
 
@@ -963,7 +877,7 @@
 		// validate wires onLintClick, or passes markers up front). Otherwise every other
 		// CodeEditor would render an empty 18px lint gutter column.
 		if (onLintClickRef || lintMarkers.length > 0) {
-			extensions.push(currentLintField, lintGutterField, lintDecorationsField, lintGutter);
+			extensions.push(lintTheme, currentLintField, lintGutterField, lintDecorationsField, lintGutter);
 		}
 
 		// Added-line highlight fields are always wired (empty = no decorations) so a consumer
@@ -1253,37 +1167,6 @@
 		box-shadow: 0 0 4px #10b981;
 	}
 
-	/* --- Compose Validate lint markers ------------------------------------------- */
-	div :global(.cm-lint-gutter) {
-		width: 18px;
-	}
-	div :global(.cm-lint-marker) {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 14px;
-		height: 14px;
-		margin: 3px 2px;
-		cursor: pointer;
-		opacity: 0.9;
-		transition: opacity 0.12s ease, transform 0.08s ease;
-	}
-	div :global(.cm-lint-marker svg) { width: 13px; height: 13px; }
-	div :global(.cm-lint-marker:hover) { opacity: 1; transform: scale(1.15); }
-	div :global(.cm-lint-error) { color: #ef4444; }
-	div :global(.cm-lint-warn) { color: #f59e0b; }
-	div :global(.cm-lint-info) { color: #3b82f6; }
-
-	/* Line highlight: a faint tint by severity (no gutter bar). */
-	div :global(.cm-lint-line-error) {
-		background-color: rgba(239, 68, 68, 0.08);
-	}
-	div :global(.cm-lint-line-warn) {
-		background-color: rgba(245, 158, 11, 0.08);
-	}
-	div :global(.cm-lint-line-info) {
-		background-color: rgba(59, 130, 246, 0.06);
-	}
 
 	/* Freshly-added lines (e.g. a service merged into an existing compose) - green wash + left rail. */
 	div :global(.cm-added-line) {

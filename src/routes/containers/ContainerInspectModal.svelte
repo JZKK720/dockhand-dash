@@ -14,10 +14,12 @@
 	import { copyToClipboard } from '$lib/utils/clipboard';
 	import { displayContainerUser } from '$lib/utils/effective-container-user';
 	import { parseCustomUrl } from '$lib/utils/custom-url';
+	import { shellPathFromLabel } from '$lib/utils/shell-detection';
 	import { formatBytes } from '$lib/utils/format';
 	import { Input } from '$lib/components/ui/input';
 	import { Label } from '$lib/components/ui/label';
-	import { currentEnvironment, appendEnvParam, environments } from '$lib/stores/environment';
+	import { appendEnvParam, environments } from '$lib/stores/environment';
+	import { fallbackEnv, multiScope } from '$lib/stores/environment-scope';
 	import { canAccess } from '$lib/stores/auth';
 	import ImageLayersView from '../images/ImageLayersView.svelte';
 	import ContainerComposeTab from './ContainerComposeTab.svelte';
@@ -29,6 +31,7 @@
 	import { formatDateTime, appSettings } from '$lib/stores/settings';
 	import { formatHostPortUrl } from '$lib/utils/url';
 	import { containerStore } from '$lib/stores/containers';
+	import { containerScope } from '$lib/stores/container-scope';
 	import { m } from '$lib/paraglide/messages.js';
 	import CooldownNotesModal from '$lib/components/CooldownNotesModal.svelte';
 
@@ -47,15 +50,26 @@
 		onEdit?: (id: string) => void;
 		/** Runs the image update. The parent owns the update modal, so this closes ours. */
 		onUpdate?: (id: string, name: string) => void;
+		/** The container's environment; defaults to the current one. */
+		envId?: number | null;
 	}
 
-	let { open = $bindable(), containerId, containerName, onRename, onStart, onStop, onRestart, onRemove, onEdit, onUpdate }: Props = $props();
+	let { open = $bindable(), containerId, containerName, onRename, onStart, onStop, onRestart, onRemove, onEdit, onUpdate, envId: envIdProp = null }: Props = $props();
+
+	// The environment this container lives in: the caller's, else the current one.
+	const targetEnv = $derived(
+		envIdProp != null
+			? { id: envIdProp, name: $environments.find((e) => e.id === envIdProp)?.name ?? String(envIdProp) }
+			: $fallbackEnv
+	);
 
 	// Whether this container has a newer image waiting, from the same store the list reads.
-	const hasImageUpdate = $derived($containerStore.pendingUpdateIds.includes(containerId));
+	// In the multi view the list reads the merged per-env stores, so the modal does too.
+	const updateState = $derived($multiScope ? $containerScope : $containerStore);
+	const hasImageUpdate = $derived(updateState.pendingUpdateIds.includes(containerId));
 	// Hours left on a held update. An update exists, but the image is too young to
 	// apply, so it is shown as waiting rather than offered.
-	const cooldownHours = $derived($containerStore.coolingDown.get(containerId) ?? null);
+	const cooldownHours = $derived(updateState.coolingDown.get(containerId) ?? null);
 
 	function doUpdate() {
 		if (!onUpdate) return;
@@ -134,6 +148,8 @@
 	// change reconnects the session.
 	let terminalShell = $state('/bin/sh');
 	let terminalUser = $state('root');
+	// The container's dockhand.shell default (if any), handed to the picker.
+	const preferredShell = $derived(shellPathFromLabel(containerData?.Config?.Labels?.['dockhand.shell']));
 
 	// Rename state
 	let isEditing = $state(false);
@@ -277,7 +293,7 @@
 	async function fetchNetworks() {
 		networksLoading = true;
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = targetEnv?.id ?? null;
 			const response = await fetch(appendEnvParam('/api/networks', envId));
 			if (response.ok) {
 				availableNetworks = await response.json();
@@ -293,7 +309,7 @@
 		if (!selectedNetwork || !containerId) return;
 		networkConnecting = true;
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = targetEnv?.id ?? null;
 			const response = await fetch(appendEnvParam(`/api/networks/${selectedNetwork}/connect`, envId), {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -318,7 +334,7 @@
 	async function disconnectFromNetwork(networkId: string, networkName: string) {
 		networkDisconnecting = networkName;
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = targetEnv?.id ?? null;
 			const response = await fetch(appendEnvParam(`/api/networks/${networkId}/disconnect`, envId), {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -339,7 +355,7 @@
 	}
 
 	// Current environment details for port URL generation
-	const currentEnvDetails = $derived($environments.find(e => e.id === $currentEnvironment?.id) ?? null);
+	const currentEnvDetails = $derived($environments.find(e => e.id === targetEnv?.id) ?? null);
 
 	function extractHostFromUrl(urlString: string): string | null {
 		if (!urlString) return null;
@@ -398,7 +414,7 @@
 		}
 		renaming = true;
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = targetEnv?.id ?? null;
 			const response = await fetch(appendEnvParam(`/api/containers/${containerId}/rename`, envId), {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -489,7 +505,7 @@
 		loading = true;
 		error = '';
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = targetEnv?.id ?? null;
 			const response = await fetch(appendEnvParam(`/api/containers/${containerId}/inspect`, envId));
 			if (!response.ok) {
 				throw new Error(m.containers_inspect_fetch_details_failed());
@@ -519,7 +535,7 @@
 	async function fetchStats() {
 		if (!containerId || !containerData?.State?.Running) return;
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = targetEnv?.id ?? null;
 			const response = await fetch(appendEnvParam(`/api/containers/${containerId}/stats`, envId));
 			if (response.ok) {
 				const stats = await response.json();
@@ -561,7 +577,7 @@
 		}
 		processesError = '';
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = targetEnv?.id ?? null;
 			const response = await fetch(appendEnvParam(`/api/containers/${containerId}/top`, envId));
 			if (response.ok) {
 				const data = await response.json();
@@ -745,8 +761,8 @@
 						<Pencil class="w-3 h-3 text-muted-foreground hover:text-foreground" />
 					</button>
 				{/if}
-				{#if $currentEnvironment}
-					<span class="font-semibold">{m.modalheader_on_env()} <span class="text-amber-600 dark:text-amber-400">{$currentEnvironment.name}</span></span>
+				{#if targetEnv}
+					<span class="font-semibold">{m.modalheader_on_env()} <span class="text-amber-600 dark:text-amber-400">{targetEnv.name}</span></span>
 				{/if}
 				{@const composeStack = containerData?.Config?.Labels?.['com.docker.compose.project']}
 				{#if composeStack && !loading}
@@ -756,7 +772,7 @@
 								type="button"
 								onclick={() => {
 									open = false;
-									goto(appendEnvParam(`/stacks?search=${encodeURIComponent(composeStack)}`, $currentEnvironment?.id ?? null));
+									goto(appendEnvParam(`/stacks?search=${encodeURIComponent(composeStack)}`, targetEnv?.id ?? null));
 								}}
 								class="cursor-pointer inline-flex items-center"
 							>
@@ -1212,7 +1228,7 @@
 							containerId={containerId}
 							containerName={containerName || containerId.slice(0, 12)}
 							visible={showLogs}
-							envId={$currentEnvironment?.id ?? null}
+							envId={targetEnv?.id ?? null}
 							fillHeight={true}
 							showCloseButton={false}
 							onClose={() => showLogs = false}
@@ -1227,10 +1243,11 @@
 							<div class="flex items-center gap-4 flex-wrap shrink-0">
 								<ShellUserPicker
 									containerId={containerId}
-									envId={$currentEnvironment?.id ?? null}
+									envId={targetEnv?.id ?? null}
 									bind:shell={terminalShell}
 									bind:user={terminalUser}
 									mode="exec"
+									{preferredShell}
 								/>
 							</div>
 							<div class="flex-1 min-h-0">
@@ -1241,7 +1258,7 @@
 									user={terminalUser}
 									mode="exec"
 									visible={activeTab === 'terminal'}
-									envId={$currentEnvironment?.id ?? null}
+									envId={targetEnv?.id ?? null}
 									fillHeight={true}
 									onClose={() => { terminalStarted = false; activeTab = 'overview'; }}
 								/>
@@ -1255,6 +1272,7 @@
 							<ImageLayersView
 								imageId={containerData.Image}
 								imageName={containerData.Config?.Image || containerData.Image}
+								envId={targetEnv?.id ?? null}
 								visible={activeTab === 'layers'}
 							/>
 						{:else}
@@ -1549,7 +1567,7 @@
 						{#if containerData.State?.Running && !containerData.State?.Paused}
 							<FileBrowserPanel
 								containerId={containerId}
-								envId={$currentEnvironment?.id ?? undefined}
+								envId={targetEnv?.id ?? undefined}
 								initialPath={fileBrowserStartPath(containerData.Config?.WorkingDir)}
 							/>
 						{:else if containerData.State?.Paused}
@@ -2003,7 +2021,7 @@
 							<ContainerComposeTab
 								{containerId}
 								containerName={containerName || containerId.slice(0, 12)}
-								envId={$currentEnvironment?.id ?? null}
+								envId={targetEnv?.id ?? null}
 							/>
 						{/if}
 					</Tabs.Content>
@@ -2021,7 +2039,7 @@
 <CooldownNotesModal
 	bind:container={cooldownNotesContainer}
 	{cooldownHours}
-	envId={$currentEnvironment?.id ?? null}
+	envId={targetEnv?.id ?? null}
 	onUpdateNow={onUpdate ? (id, name) => onUpdate(id, name) : undefined}
 />
 

@@ -19,12 +19,13 @@
 	import EnvironmentIcon from '$lib/components/EnvironmentIcon.svelte';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Select from '$lib/components/ui/select';
-	import { currentEnvironment, appendEnvParam, environments } from '$lib/stores/environment';
+	import { appendEnvParam, environments } from '$lib/stores/environment';
+	import { fallbackEnv } from '$lib/stores/environment-scope';
 	import { formatDateTime } from '$lib/stores/settings';
 	import { watchJob } from '$lib/utils/sse-fetch';
 	import ConfirmPopover from '$lib/components/ConfirmPopover.svelte';
 	import { Checkbox } from '$lib/components/ui/checkbox';
-	import { getRepoTypeIcon, parseRetention, parseOptions, retentionSummary as getRetentionSummary, formatCron, runBackupAction, classifyJobResult, tagLogLine, fetchBackupExecutions, pickDuplicateDestinationId, duplicateStartsEnabled, scheduleToSave, retentionOnScheduleToggle, type RetentionFields, type BackupAction, type BackupFormState } from '$lib/utils/backup';
+	import { getRepoTypeIcon, parseRetention, parseOptions, retentionSummary as getRetentionSummary, formatCron, runBackupAction, classifyJobResult, tagLogLine, fetchBackupExecutions, pickDuplicateDestinationId, duplicateStartsEnabled, scheduleToSave, retentionOnScheduleToggle, configBacksUpAllVolumes, type RetentionFields, type BackupAction, type BackupFormState } from '$lib/utils/backup';
 	import { cronstrueLocale } from '$lib/i18n/cron';
 	import { reconcileSelectedVolumeKeys, fileBindKeys } from '$lib/utils/mounts';
 	import { m } from '$lib/paraglide/messages.js';
@@ -45,7 +46,7 @@
 	interface Destination { id: number; name: string; repository: string; hostPath?: string | null; }
 	interface BackupConfig {
 		id: number; destinationId: number; enabled: boolean; schedule: string;
-		retention: string | null; options?: string | null; stopBeforeBackup: boolean; selectedVolumes: string[] | null;
+		retention: string | null; options?: string | null; stopBeforeBackup: boolean; allVolumes?: boolean; selectedVolumes: string[] | null;
 		lastBackupStatus?: string | null; lastBackupAt?: string | null;
 	}
 
@@ -169,8 +170,8 @@
 	const progressDest = $derived(destinations.find((d) => d.id === progressDestId));
 	const progressEnv = $derived($environments.find((e) => e.id === envId));
 
-	const envId = $derived(environmentId ?? $currentEnvironment?.id ?? null);
-	// The full env carries connectionType/host (currentEnvironment does not), needed
+	const envId = $derived(environmentId ?? $fallbackEnv?.id ?? null);
+	// The full env carries connectionType/host (the fallback env does not), needed
 	// for the local-repo guard.
 	const fullEnv = $derived($environments.find((e) => e.id === envId));
 
@@ -264,7 +265,7 @@
 		editWebhookFailure = opts.webhookFailure || '';
 		excludedStackFiles = Array.isArray(opts.excludedStackFiles) ? opts.excludedStackFiles : [];
 		editStopBefore = cfg.stopBeforeBackup;
-		editAllVolumes = cfg.selectedVolumes === null;
+		editAllVolumes = configBacksUpAllVolumes(cfg);
 		const storedSel = cfg.selectedVolumes ? (typeof cfg.selectedVolumes === 'string' ? JSON.parse(cfg.selectedVolumes) : cfg.selectedVolumes) : [];
 		// Reconcile a stored selection (may hold legacy names) to the current volume keys.
 		editSelectedVolumes = reconcileSelectedVolumeKeys(volumes, storedSel);
@@ -334,7 +335,7 @@
 		if (editWebhookSuccess !== (opts.webhookSuccess || '')) return true;
 		if (editWebhookFailure !== (opts.webhookFailure || '')) return true;
 		if (editStopBefore !== cfg.stopBeforeBackup) return true;
-		if (editAllVolumes !== (cfg.selectedVolumes === null)) return true;
+		if (editAllVolumes !== configBacksUpAllVolumes(cfg)) return true;
 		const storedSel = cfg.selectedVolumes
 			? (typeof cfg.selectedVolumes === 'string' ? JSON.parse(cfg.selectedVolumes) : cfg.selectedVolumes)
 			: [];
@@ -521,7 +522,7 @@
 	}
 
 	function volumeSummary(cfg: BackupConfig): string {
-		if (cfg.selectedVolumes === null) return m.containers_backup_all_volumes({ count: volumes.length });
+		if (configBacksUpAllVolumes(cfg)) return m.containers_backup_all_volumes({ count: volumes.length });
 		const sel = typeof cfg.selectedVolumes === 'string' ? JSON.parse(cfg.selectedVolumes) : cfg.selectedVolumes;
 		return m.containers_backup_volumes_selected({ selected: sel.length, total: volumes.length });
 	}
@@ -569,7 +570,7 @@
 	}
 
 	onMount(() => { fetchDestinations(); fetchConfigs(); });
-	// Resolve the stack path once envId is known (it's derived from $currentEnvironment, which
+	// Resolve the stack path once envId is known (it can come from $fallbackEnv, which
 	// may not be ready at mount). Re-runs if the environment changes.
 	$effect(() => { if (type === 'stack' && envId != null) { void fetchStackPath(); void fetchStackListing(); } });
 </script>

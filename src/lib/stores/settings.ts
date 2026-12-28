@@ -9,6 +9,7 @@ import { browser } from '$app/environment';
 import {
 	buildFormatters,
 	formatDatePartWith,
+	formatCalendarDate as formatCalendarDatePart,
 	formatTimePartWith,
 	parseTimestamp,
 	type DateTimeFormatters
@@ -30,6 +31,7 @@ export interface AppSettings {
 	showStoppedContainers: boolean;
 	highlightUpdates: boolean;
 	showGitCommitHash: boolean;
+	reviewGitDeploys: boolean;
 	timeFormat: TimeFormat;
 	dateFormat: DateFormat;
 	downloadFormat: DownloadFormat;
@@ -65,6 +67,8 @@ export interface AppSettings {
 	defaultComposeTemplate: string;
 	labelFilterMode: LabelFilterMode;
 	defaultBackupImage: string;
+	defaultBackupNetworkMode: string;   // '' | 'host' | 'bridge' | 'none' | <custom-network>
+	defaultBackupDns: string[];         // empty = inherit from the daemon
 	honorProxyLabels: boolean;
 	showImageChangelogLinks: boolean;
 	// Fetch app logos from selfh.st for container icons (off by default; opt-in).
@@ -82,6 +86,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 	showStoppedContainers: true,
 	highlightUpdates: true,
 	showGitCommitHash: false,
+	reviewGitDeploys: false,
 	timeFormat: '24h',
 	dateFormat: 'DD.MM.YYYY',
 	downloadFormat: 'tar',
@@ -143,7 +148,9 @@ services:
 `,
 	// Empty until the API responds with the real version-pinned default — never
 	// flash a hardcoded `:latest` (which the backup engine never actually uses).
-	defaultBackupImage: ''
+	defaultBackupImage: '',
+	defaultBackupNetworkMode: '',
+	defaultBackupDns: []
 };
 
 // Derive logMaxLines from a settings payload — prefers the new field; if absent
@@ -179,6 +186,7 @@ function createSettingsStore() {
 					showStoppedContainers: settings.showStoppedContainers ?? DEFAULT_SETTINGS.showStoppedContainers,
 					highlightUpdates: settings.highlightUpdates ?? DEFAULT_SETTINGS.highlightUpdates,
 					showGitCommitHash: settings.showGitCommitHash ?? DEFAULT_SETTINGS.showGitCommitHash,
+					reviewGitDeploys: settings.reviewGitDeploys ?? DEFAULT_SETTINGS.reviewGitDeploys,
 					timeFormat: settings.timeFormat ?? DEFAULT_SETTINGS.timeFormat,
 					dateFormat: settings.dateFormat ?? DEFAULT_SETTINGS.dateFormat,
 					downloadFormat: settings.downloadFormat ?? DEFAULT_SETTINGS.downloadFormat,
@@ -214,6 +222,8 @@ function createSettingsStore() {
 					defaultComposeTemplate: settings.defaultComposeTemplate ?? DEFAULT_SETTINGS.defaultComposeTemplate,
 					labelFilterMode: settings.labelFilterMode ?? DEFAULT_SETTINGS.labelFilterMode,
 					defaultBackupImage: settings.defaultBackupImage ?? DEFAULT_SETTINGS.defaultBackupImage,
+					defaultBackupNetworkMode: settings.defaultBackupNetworkMode ?? DEFAULT_SETTINGS.defaultBackupNetworkMode,
+					defaultBackupDns: Array.isArray(settings.defaultBackupDns) ? settings.defaultBackupDns : DEFAULT_SETTINGS.defaultBackupDns,
 					honorProxyLabels: settings.honorProxyLabels ?? DEFAULT_SETTINGS.honorProxyLabels,
 					showImageChangelogLinks: settings.showImageChangelogLinks ?? DEFAULT_SETTINGS.showImageChangelogLinks,
 					useSelfhstIcons: settings.useSelfhstIcons ?? DEFAULT_SETTINGS.useSelfhstIcons,
@@ -246,6 +256,7 @@ function createSettingsStore() {
 					showStoppedContainers: updatedSettings.showStoppedContainers ?? DEFAULT_SETTINGS.showStoppedContainers,
 					highlightUpdates: updatedSettings.highlightUpdates ?? DEFAULT_SETTINGS.highlightUpdates,
 					showGitCommitHash: updatedSettings.showGitCommitHash ?? DEFAULT_SETTINGS.showGitCommitHash,
+					reviewGitDeploys: updatedSettings.reviewGitDeploys ?? DEFAULT_SETTINGS.reviewGitDeploys,
 					timeFormat: updatedSettings.timeFormat ?? DEFAULT_SETTINGS.timeFormat,
 					dateFormat: updatedSettings.dateFormat ?? DEFAULT_SETTINGS.dateFormat,
 					downloadFormat: updatedSettings.downloadFormat ?? DEFAULT_SETTINGS.downloadFormat,
@@ -281,6 +292,8 @@ function createSettingsStore() {
 					defaultComposeTemplate: updatedSettings.defaultComposeTemplate ?? DEFAULT_SETTINGS.defaultComposeTemplate,
 					labelFilterMode: updatedSettings.labelFilterMode ?? DEFAULT_SETTINGS.labelFilterMode,
 					defaultBackupImage: updatedSettings.defaultBackupImage ?? DEFAULT_SETTINGS.defaultBackupImage,
+					defaultBackupNetworkMode: updatedSettings.defaultBackupNetworkMode ?? DEFAULT_SETTINGS.defaultBackupNetworkMode,
+					defaultBackupDns: Array.isArray(updatedSettings.defaultBackupDns) ? updatedSettings.defaultBackupDns : DEFAULT_SETTINGS.defaultBackupDns,
 					honorProxyLabels: updatedSettings.honorProxyLabels ?? DEFAULT_SETTINGS.honorProxyLabels,
 					showImageChangelogLinks: updatedSettings.showImageChangelogLinks ?? DEFAULT_SETTINGS.showImageChangelogLinks,
 					useSelfhstIcons: updatedSettings.useSelfhstIcons ?? DEFAULT_SETTINGS.useSelfhstIcons,
@@ -354,6 +367,13 @@ function createSettingsStore() {
 			update((current) => {
 				const newSettings = { ...current, showGitCommitHash: value };
 				saveSettings({ showGitCommitHash: value });
+				return newSettings;
+			});
+		},
+		setReviewGitDeploys: (value: boolean) => {
+			update((current) => {
+				const newSettings = { ...current, reviewGitDeploys: value };
+				saveSettings({ reviewGitDeploys: value });
 				return newSettings;
 			});
 		},
@@ -616,6 +636,20 @@ function createSettingsStore() {
 				return newSettings;
 			});
 		},
+		setDefaultBackupNetworkMode: (value: string) => {
+			update((current) => {
+				const newSettings = { ...current, defaultBackupNetworkMode: value };
+				saveSettings({ defaultBackupNetworkMode: value });
+				return newSettings;
+			});
+		},
+		setDefaultBackupDns: (value: string[]) => {
+			update((current) => {
+				const newSettings = { ...current, defaultBackupDns: value };
+				saveSettings({ defaultBackupDns: value });
+				return newSettings;
+			});
+		},
 		setHonorProxyLabels: (value: boolean) => {
 			update((current) => {
 				const newSettings = { ...current, honorProxyLabels: value };
@@ -736,6 +770,15 @@ export function formatDateTime(date: Date | string | number, includeSeconds = fa
 export function formatDate(date: Date | string | number): string {
 	const d = parseTimestamp(date);
 	return formatDatePart(d);
+}
+
+/**
+ * Format a bare `YYYY-MM-DD` CALENDAR date (no wall-clock, no timezone) per the user's
+ * dateFormat preference. Use this for dates that are a day on a calendar - a DHI
+ * end-of-life/release date - never routing them through a timezone-shifting Date instant.
+ */
+export function formatCalendarDate(ymd: string | undefined | null): string {
+	return formatCalendarDatePart(ymd, cachedDateFormat);
 }
 
 /**

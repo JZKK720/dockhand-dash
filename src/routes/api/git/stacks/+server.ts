@@ -6,17 +6,21 @@ import {
 	getGitCredentials,
 	getGitRepository,
 	createGitRepository,
+	getGitRepositories,
 	upsertStackSource,
 	setStackEnvVars,
 	getStackSource,
 	secretProviderExists
 } from '$lib/server/db';
 import { deployGitStack } from '$lib/server/git';
+import { chooseRepositoryForNewStack } from '$lib/server/git-repo-choice-core';
 import { authorize } from '$lib/server/authorize';
+import { filterByAccessibleEnv } from '$lib/server/env-scope-filter';
 import { registerSchedule } from '$lib/server/scheduler';
 import { auditGitStack } from '$lib/server/audit';
 import { createJobResponse } from '$lib/server/sse';
 import { allowSecretlessWebhook, webhookConfigRequiresSecret } from '$lib/server/webhook-secret-policy';
+import { deniesEnvScope } from '$lib/server/env-scope';
 
 // Stack name validation: Docker Compose requires lowercase; must start with a
 // letter or number, and contain only lowercase letters, numbers, hyphens, underscores
@@ -42,7 +46,10 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 
 	try {
 
-		const stacks = await getGitStacks(envIdNum);
+		const allStacks = await getGitStacks(envIdNum);
+		// When no env is given the query returns every environment's rows, so an
+		// enterprise non-admin must see only the environments they can access.
+		const stacks = filterByAccessibleEnv(allStacks, await auth.getAccessibleEnvironmentIds());
 		// The webhook secret authenticates the public deploy-trigger endpoints, so it must
 		// not travel to a viewer. Expose only whether one is set; the real value stays in
 		// the DB where webhook verification reads it directly.
@@ -60,9 +67,10 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 /**
  * @openapi
  * summary: Create a git-deployed stack (from an existing repo or new repo url/branch)
- * body: {stackName:string!, environmentId:integer, repositoryId:integer, secretProviderId:integer, webhookEnabled:boolean, webhookSecret:string,takeOverExternalStack:boolean}
+ * description: With `url` instead of `repositoryId`, a repository record named after the stack (or `repoName`) is created; when a record with that name that no stack uses points at the same URL and credential (for example left by a deleted stack), it is reused and a different `branch` becomes the stack's own branch; a record with that name in use or for another URL makes the new one `<name>-2`, `<name>-3` and so on.
+ * body: {stackName:string!, environmentId:integer, repositoryId:integer, url:string, branch:string, credentialId:integer, repoName:string, composePath:string, envFilePath:string, contextDir:string, secretProviderId:integer, webhookEnabled:boolean, webhookSecret:string, takeOverExternalStack:boolean}
  * resp-400: Invalid stack name, or secretProviderId is not a number/null
- * resp-403: Permission denied (needs stacks:create; binding a secret provider also needs secrets:view)
+ * resp-403: Permission denied (needs stacks:create; binding a secret provider also needs secrets:view), or the environment is missing or out of scope (Enterprise non-admin)
  * resp-409: A stack with this name already exists in the environment
  * resp-500: Failed to create the git stack
  */
@@ -76,6 +84,9 @@ export const POST: RequestHandler = async (event) => {
 		// Permission check with environment context
 		if (auth.authEnabled && !await auth.can('stacks', 'create', data.environmentId || undefined)) {
 			return json({ error: 'Permission denied' }, { status: 403 });
+		}
+		if (await deniesEnvScope(auth, typeof data.environmentId === 'number' ? data.environmentId : undefined)) {
+			return json({ error: 'Access denied to this environment' }, { status: 403 });
 		}
 
 		if (!data.stackName || typeof data.stackName !== 'string') {
@@ -126,6 +137,7 @@ export const POST: RequestHandler = async (event) => {
 
 		// Either repositoryId or new repo details (url, branch) must be provided
 		let repositoryId = data.repositoryId;
+		let branchOverride: string | null = null;
 
 		if (!repositoryId) {
 			// Create a new repository if URL is provided
@@ -142,16 +154,27 @@ export const POST: RequestHandler = async (event) => {
 				}
 			}
 
-			// Create the repository first
-			const repoName = data.repoName || data.stackName;
+			// Create the repository first, or reuse the one a deleted stack of the same name left.
+			const inUse = new Set((await getGitStacks()).map((gs) => gs.repositoryId));
+			const choice = chooseRepositoryForNewStack(await getGitRepositories(), inUse, {
+				name: data.repoName || data.stackName,
+				url: data.url,
+				branch: data.branch || 'main',
+				credentialId: data.credentialId || null
+			});
 			try {
-				const repo = await createGitRepository({
-					name: repoName,
-					url: data.url,
-					branch: data.branch || 'main',
-					credentialId: data.credentialId || null
-				});
-				repositoryId = repo.id;
+				if ('reuse' in choice) {
+					repositoryId = choice.reuse.id;
+					branchOverride = choice.branchOverride;
+				} else {
+					const repo = await createGitRepository({
+						name: choice.create,
+						url: data.url,
+						branch: data.branch || 'main',
+						credentialId: data.credentialId || null
+					});
+					repositoryId = repo.id;
+				}
 			} catch (error: any) {
 				if (error.message?.includes('UNIQUE constraint failed')) {
 					return json({ error: 'A repository with this name already exists' }, { status: 400 });
@@ -175,7 +198,9 @@ export const POST: RequestHandler = async (event) => {
 			// the stack inherits it (branch stays null).
 			...(data.repositoryId && typeof data.branch === 'string' && data.branch.trim()
 				? { branch: data.branch.trim() }
-				: {}),
+				: branchOverride
+					? { branch: branchOverride }
+					: {}),
 			composePath: data.composePath || 'compose.yaml',
 			envFilePath: data.envFilePath || null,
 			autoUpdate: data.autoUpdate || false,

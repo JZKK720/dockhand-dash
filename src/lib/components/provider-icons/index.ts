@@ -9,6 +9,7 @@ import ProtonPass from './ProtonPass.svelte';
 import AzureKeyVault from './AzureKeyVault.svelte';
 import KeePassXC from './KeePassXC.svelte';
 import Psono from './Psono.svelte';
+import Vaultwarden from './Vaultwarden.svelte';
 
 /** Brand icon for a secret-provider type. Falls back to a generic key icon. */
 export function getProviderIcon(type: string): IconComponent {
@@ -24,6 +25,8 @@ export function getProviderIcon(type: string): IconComponent {
 			return Doppler;
 		case 'bitwarden':
 			return Bitwarden;
+		case 'vaultwarden':
+			return Vaultwarden;
 		case 'proton':
 			return ProtonPass;
 		case 'azure-kv':

@@ -109,6 +109,19 @@ export function serializeBackupFlags(f: BackupFlags): string | null {
 }
 
 /**
+ * `selected_volumes` to store for a create/update body. allVolumes=true stores null, so a
+ * client sending `allVolumes: true, selectedVolumes: []` can't leave a row that reads as
+ * "no volumes selected". Otherwise an array is kept as sent (an empty one with
+ * allVolumes=false is a stack's "stack dir only" config), undefined leaves the stored
+ * value alone and anything else stores null.
+ */
+export function selectedVolumesToStore(allVolumes: boolean | undefined, selectedVolumes: string[] | null | undefined): string | null | undefined {
+	if (allVolumes === true) return null;
+	if (selectedVolumes === undefined) return undefined;
+	return Array.isArray(selectedVolumes) ? JSON.stringify(selectedVolumes) : null;
+}
+
+/**
  * Parse a stored `selected_volumes` JSON blob into a `string[]` or null. Guards the SHAPE,
  * not just the JSON: a corrupt/legacy row holding a string (or other non-array) must NOT
  * flow into `new Set(...)` as an iterable-of-chars, which would match no volume key and

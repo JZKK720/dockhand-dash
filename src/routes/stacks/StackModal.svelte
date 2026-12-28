@@ -13,6 +13,7 @@
 	import { parseEnvFileForForm } from '$lib/utils/env-file-values';
 	import { classifyMarker, isInlineProviderRef, resolvedRefVarNames } from '$lib/utils/invault-markers';
 	import { applyQuickFix, findingKey } from '$lib/utils/compose-quick-fix';
+	import { classifyComposeLoad } from '$lib/utils/stack-compose-load-core';
 	import { Layers, Save, Play, Code, GitGraph, GitBranch, GitCommitHorizontal, Github, Loader2, AlertCircle, X, Sun, Moon, TriangleAlert, GripVertical, GripHorizontal, FolderOpen, Copy, Check, XCircle, MapPin, ArrowRight, ArrowDown, Info, Box, FolderSync, Archive, ListChecks, History, ChevronDown, EllipsisVertical } from 'lucide-svelte';
 	import ComposeValidatePanel from './ComposeValidatePanel.svelte';
 	import BackupPanel from '../containers/BackupPanel.svelte';
@@ -24,14 +25,17 @@
 	import type { IconComponent } from '$lib/types';
 	import FilesystemBrowser from './FilesystemBrowser.svelte';
 	import DetectedComposeFile from './DetectedComposeFile.svelte';
-	import { canAccess } from '$lib/stores/auth';
+	import { canAccess, canBrowseDockhandHost } from '$lib/stores/auth';
 	import IconPickerModal from './IconPickerModal.svelte';
 	import StackIcon from '$lib/components/StackIcon.svelte';
+	import EnvironmentIcon from '$lib/components/EnvironmentIcon.svelte';
+	import HeaderEnvPicker from '$lib/components/HeaderEnvPicker.svelte';
 	import StackTagsSection from '$lib/components/StackTagsSection.svelte';
 	import PathBarItem from './PathBarItem.svelte';
 	import * as Tooltip from '$lib/components/ui/tooltip';
 	import { Badge } from '$lib/components/ui/badge';
-	import { currentEnvironment, appendEnvParam } from '$lib/stores/environment';
+	import { environments, appendEnvParam } from '$lib/stores/environment';
+	import { fallbackEnv } from '$lib/stores/environment-scope';
 	import { persistStackIcon } from '$lib/utils/stack-icon';
 	import { appSettings } from '$lib/stores/settings';
 	import { page } from '$app/stores'; // BETA GATE: backups feature flag
@@ -49,6 +53,7 @@
 	import RedeployPopover from './RedeployPopover.svelte';
 	import { hasBuildSection as detectBuildSection } from '$lib/utils/compose-build-detect';
 	import { m } from '$lib/paraglide/messages.js';
+	import { gitStackDeployedEnvVars } from '$lib/env-merge';
 
 
 	// localStorage key for persisted split ratio
@@ -77,12 +82,47 @@
 		initialStackName?: string; // Pre-fill stack name (for library deploy)
 		readonly?: boolean; // View compose content without allowing local changes
 		gitInfo?: { commit?: string; url?: string; branch?: string } | null; // Git provenance for read-only git stacks
+		/** The environment to operate in; falls back to the current one (multi-env view). */
+		envId?: number | null;
+		/** The stack runs Dockhand itself: it can be saved but not deployed from here. */
+		ownStack?: boolean;
+		/** Environments the create-mode target picker offers; empty hides it (single view). */
+		envChoices?: { id: number; name: string }[];
 		onClose: () => void;
 		onConvertToGit?: (() => void) | null;
 		onSuccess: () => void; // Called after create or save
 	}
 
-	let { open = $bindable(), mode: propMode, stackName: propStackName = '', initialCompose, initialStackName, readonly = false, gitInfo = null, onClose, onConvertToGit = null, onSuccess }: Props = $props();
+	let { open = $bindable(), mode: propMode, stackName: propStackName = '', initialCompose, initialStackName, readonly = false, gitInfo = null, envId: envIdProp = null, ownStack = false, envChoices = [], onClose, onConvertToGit = null, onSuccess }: Props = $props();
+
+	// The environment every operation in this modal targets: the row's environment in
+	// the multi-environment view (envIdProp), or a create-mode picked target, else the
+	// current one. One choke point so no fetch silently hits the wrong daemon.
+	let pickedCreateEnvId = $state<number | null>(null);
+	// Gate on propMode (the modal's ORIGINAL mode), not the mutable `mode`: after a
+	// failed "Create & Start" flips mode to 'edit' the picked target must still apply,
+	// or the follow-up save/deploy would hit the current environment instead.
+	const activeEnvId = $derived(
+		propMode === 'create' && envChoices.length > 0
+			? (pickedCreateEnvId ?? envIdProp ?? $fallbackEnv?.id ?? null)
+			: (envIdProp ?? $fallbackEnv?.id ?? null)
+	);
+	const activeEnvName = $derived(
+		$environments.find((e) => e.id === activeEnvId)?.name ?? $fallbackEnv?.name
+	);
+	// The default create target: the current environment when it is one of the choices,
+	// else the first choice (in the multi view the current env may not be ticked).
+	const defaultCreateEnvId = $derived(
+		envChoices.some((c) => c.id === $fallbackEnv?.id)
+			? ($fallbackEnv?.id ?? null)
+			: (envIdProp ?? envChoices[0]?.id ?? $fallbackEnv?.id ?? null)
+	);
+	$effect(() => {
+		if (open && propMode === 'create' && pickedCreateEnvId == null) {
+			pickedCreateEnvId = defaultCreateEnvId;
+		}
+		if (!open) pickedCreateEnvId = null;
+	});
 
 	let gitCommitCopied = $state<'ok' | 'error' | null>(null);
 	let gitUrlCopied = $state<'ok' | 'error' | null>(null);
@@ -114,7 +154,7 @@
 			}
 			return;
 		}
-		const envId = $currentEnvironment?.id ?? null;
+		const envId = activeEnvId;
 		const target = appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/icon`, envId);
 		try {
 			const next = await persistStackIcon(target, value);
@@ -144,6 +184,8 @@
 	let savingWithRestart = $state(false); // Track which save action is in progress
 	let error = $state<string | null>(null);
 	let loadError = $state<string | null>(null);
+	// The stored compose path whose file could not be read, shown with the load error.
+	let loadErrorPath = $state<string | null>(null);
 	let errors = $state<{ stackName?: string; compose?: string }>({});
 	let composeContent = $state('');
 	// Whether the current compose content declares a build: section for any service --
@@ -285,7 +327,7 @@
 			return;
 		}
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = activeEnvId;
 			const res = await fetch(appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/deploys`, envId));
 			if (!res.ok) return;
 			const data = await res.json();
@@ -350,6 +392,13 @@
 	// Original paths: loaded from server (for dirty/change detection in edit mode)
 	let originalComposePath = $state<string | null>(null);
 	let originalEnvPath = $state<string | null>(null);
+	// Hashes of the compose and .env files as last read or written, sent back as
+	// expectedHash so a save never overwrites a change made on disk meanwhile.
+	let loadedComposeHash: string | null = null;
+	let loadedEnvHash: string | null = null;
+	let savedRawEnv: string | null = null;
+	let fileConflict = $state<'compose' | 'env' | null>(null);
+	let fileConflictProceed: (() => void) | null = null;
 
 	// Auto-computed path from API (for create mode - tracks what the default would be)
 	let autoComputedComposePath = $state('');
@@ -401,7 +450,7 @@
 			if (seq !== validateSeq) return; // modal reopened, or a newer validate started
 		}
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = activeEnvId;
 			const name = (mode === 'edit' ? stackName : newStackName) || 'stack';
 			// Send the editor's current env vars (incl. secrets) so `docker compose config`
 			// resolves ${VAR} the same way a deploy will, instead of flagging "VAR not set".
@@ -453,6 +502,21 @@
 			if (seq === validateSeq) validateLoading = false;
 		}
 	}
+
+	// A report belongs to the environment it ran against: picking another target re-runs it.
+	let lastValidateEnvId: number | null = null;
+	$effect(() => {
+		const env = activeEnvId;
+		if (!open) {
+			lastValidateEnvId = null;
+			return;
+		}
+		const prev = lastValidateEnvId;
+		lastValidateEnvId = env;
+		if (prev !== null && prev !== env && untrack(() => validatePanelOpen)) {
+			untrack(() => void runComposeValidate());
+		}
+	});
 
 	// Two finding lists are "the same" set (order-independent) by their stable keys.
 	function sameFindingSet(
@@ -659,7 +723,7 @@
 	 * guard itself). Only meaningful for an absolute custom path.
 	 */
 	async function guardComposePersistence(composePath: string, proceed: () => void) {
-		const envId = $currentEnvironment?.id ?? null;
+		const envId = activeEnvId;
 		const probeName = mode === 'edit' ? stackName : (newStackName.trim() || 'new-stack');
 		try {
 			const res = await fetch(
@@ -695,7 +759,7 @@
 		const newEnvPath = workingEnvPath ? `${newDir}/.env` : '';
 
 		// Check if old directory has files to move
-		const envId = $currentEnvironment?.id ?? null;
+		const envId = activeEnvId;
 		try {
 			const response = await fetch(
 				appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/check-path-change`, envId),
@@ -736,6 +800,18 @@
 		workingComposePath = newComposePath;
 		workingEnvPath = newEnvPath;
 		isDirty = true;
+	}
+
+	function confirmFileConflict() {
+		const go = fileConflictProceed;
+		fileConflict = null;
+		fileConflictProceed = null;
+		go?.();
+	}
+
+	function cancelFileConflict() {
+		fileConflict = null;
+		fileConflictProceed = null;
 	}
 
 	// "Use it anyway". A continuation (create/save) runs first; otherwise this is the
@@ -786,7 +862,7 @@
 		if (!pendingNewComposePath || !changeLocationOldDir) return;
 
 		movingLocation = true;
-		const envId = $currentEnvironment?.id ?? null;
+		const envId = activeEnvId;
 
 		try {
 			// Call API to move files
@@ -1188,7 +1264,11 @@
 			return undefined;
 		})();
 		const refPairs = inlineRefPairs();
-		if (!selector && refPairs.length === 0) {
+		// SOPS has no selector: the server decrypts this stack's env file instead.
+		const stackProbe = selectedProviderType === 'sops' && mode === 'edit' && stackName
+			? { stack: stackName, env: activeEnvId }
+			: {};
+		if (!selector && refPairs.length === 0 && !('stack' in stackProbe)) {
 			providerKeySet = new Set();
 			probeError = null;
 			updateEditorMarkers();
@@ -1199,7 +1279,7 @@
 			const response = await fetch(`/api/secret-providers/${formSecretProviderId}/probe`, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ selector, refs: refPairs.map((p) => p.ref) })
+				body: JSON.stringify({ selector, refs: refPairs.map((p) => p.ref), ...stackProbe })
 			});
 			if (seq !== probeSeq) return; // a newer probe superseded this one
 			const data = await response.json();
@@ -1397,23 +1477,26 @@
 
 		loading = true;
 		loadError = null;
+		loadErrorPath = null;
 		error = null;
 		needsFileLocation = false;
 
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = activeEnvId;
 
 			// Load compose file
 			const response = await fetch(appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/compose`, envId));
-			const data = await response.json();
+			// An error body that is not JSON (a proxy's HTML page) falls to the generic message.
+			const data = response.ok ? await response.json() : await response.json().catch(() => null);
 
-			if (!response.ok) {
+			const load = classifyComposeLoad(response.ok, data);
+			if (load.kind !== 'loaded') {
 				// Check if this stack needs file location selection
-				if (data.needsFileLocation) {
+				if (load.kind === 'needsLocation') {
 					needsFileLocation = true;
 					// Initialize paths from response (may have suggested paths)
-					workingComposePath = data.composePath || '';
-					workingEnvPath = data.envPath || '';
+					workingComposePath = load.composePath;
+					workingEnvPath = load.envPath;
 					// Show empty editors - user can browse for files
 					composeContent = '';
 					rawEnvContent = '';
@@ -1472,10 +1555,12 @@
 					}
 					return;
 				}
-				throw new Error((typeof data.error === 'string' ? data.error : data.message) || 'Failed to load compose file');
+				loadErrorPath = load.composePath;
+				throw new Error(load.message || m.stacks_modal_load_compose_failed());
 			}
 
 			composeContent = data.content;
+			loadedComposeHash = typeof data.hash === 'string' ? data.hash : null;
 			// Set working paths
 			workingComposePath = data.composePath || '';
 			workingEnvPath = data.envPath || '';
@@ -1503,42 +1588,76 @@
 				console.error('Failed to load stack volumes:', e);
 			}
 
-			// Load both env endpoints in parallel, then process results together
-			const [envResponse, rawEnvResponse] = await Promise.all([
-				fetch(appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/env`, envId)),
-				fetch(appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/env/raw`, envId))
-			]);
-
-			// Process env vars from DB
-			let loadedVars: EnvVar[] = [];
-			if (envResponse.ok) {
-				const envData = await envResponse.json();
-				loadedVars = envData.variables || [];
-				hadExistingDbVars = loadedVars.length > 0;
-				existingSecretKeys = new Set(
-					loadedVars.filter(v => v.isSecret && v.key.trim()).map(v => v.key.trim())
-				);
-				// Provider-injected key names from the last deploy (banner)
-				injectedSecretKeys = envData.injectedSecretKeys ?? [];
-			}
-
-			// Process raw .env file content
-			let loadedRawContent = '';
-			if (rawEnvResponse.ok) {
-				const rawEnvData = await rawEnvResponse.json();
-				loadedRawContent = rawEnvData.content || '';
-			}
+			const { loadedVars, loadedRawContent } = await fetchEnvState(envId);
 
 			// Pass data directly to syncAfterLoad - no tick() needed
 			// This sets both envVars and rawEnvContent synchronously via the panel
 			loading = false;
 			await tick(); // Wait for panel ref to be available
-			envVarsPanelRef?.syncAfterLoad(loadedVars, loadedRawContent);
+			savedRawEnv = envVarsPanelRef?.syncAfterLoad(loadedVars, loadedRawContent) ?? null;
 			isDirty = false;
 
 		} catch (e: any) {
 			loadError = e.message;
 			loading = false;
+		}
+	}
+
+	// The stack's env vars (DB) and raw .env (disk), as the editor loads them.
+	async function fetchEnvState(envId: number | null | undefined) {
+		// Load both env endpoints in parallel, then process results together
+		const [envResponse, rawEnvResponse] = await Promise.all([
+			fetch(appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/env`, envId)),
+			fetch(appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/env/raw`, envId))
+		]);
+
+		// Process env vars from DB
+		let loadedVars: EnvVar[] = [];
+		if (envResponse.ok) {
+			const envData = await envResponse.json();
+			loadedVars = envData.variables || [];
+			hadExistingDbVars = loadedVars.length > 0;
+			existingSecretKeys = new Set(
+				loadedVars.filter(v => v.isSecret && v.key.trim()).map(v => v.key.trim())
+			);
+			// Provider-injected key names from the last deploy (banner)
+			injectedSecretKeys = envData.injectedSecretKeys ?? [];
+		}
+
+		// Process raw .env file content
+		let loadedRawContent = '';
+		if (rawEnvResponse.ok) {
+			const rawEnvData = await rawEnvResponse.json();
+			loadedRawContent = rawEnvData.content || '';
+			loadedEnvHash = typeof rawEnvData.hash === 'string' ? rawEnvData.hash : null;
+			// A git stack's additional env file: show what the deploy applies, in its order.
+			if (readonly && rawEnvData.additionalContent) {
+				loadedVars = gitStackDeployedEnvVars(loadedRawContent, rawEnvData.additionalContent, loadedVars);
+				loadedRawContent = '';
+			}
+		}
+		return { loadedVars, loadedRawContent };
+	}
+
+	// "Reload from disk" in the conflict dialog: replace the editor's copy of the file
+	// that changed with what is on disk now, keeping the other file's edits.
+	async function reloadConflictedFile() {
+		const which = fileConflict;
+		cancelFileConflict();
+		const envId = activeEnvId;
+		try {
+			if (which === 'compose') {
+				const res = await fetch(appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/compose`, envId));
+				const data = await res.json();
+				if (!res.ok) throw new Error(data?.error || m.stacks_modal_load_compose_failed());
+				composeContent = data.content;
+				loadedComposeHash = typeof data.hash === 'string' ? data.hash : null;
+			} else if (which === 'env') {
+				const { loadedVars, loadedRawContent } = await fetchEnvState(envId);
+				savedRawEnv = envVarsPanelRef?.syncAfterLoad(loadedVars, loadedRawContent) ?? null;
+			}
+		} catch (e: any) {
+			operationError = { title: m.stacks_modal_save_failed(), message: e.message || m.stacks_modal_save_error() };
 		}
 	}
 
@@ -1548,7 +1667,7 @@
 
 		validating = true;
 		try {
-			const envId = $currentEnvironment?.id ?? null;
+			const envId = activeEnvId;
 			// Use 'new' as placeholder stack name for new stacks
 			const stackNameForValidation = mode === 'edit' ? stackName : (newStackName.trim() || 'new');
 			// Pass current UI env vars and non-secret values for validation
@@ -1613,7 +1732,7 @@
 			return guardComposePersistence(workingComposePath.trim(), () => handleCreate(start, true, deployOptions));
 		}
 
-		const envId = $currentEnvironment?.id ?? null;
+		const envId = activeEnvId;
 
 		// Check if stack already exists
 		try {
@@ -1749,7 +1868,7 @@
 		}
 	}
 
-	async function handleSave(restart = false, moveFromDir: string | null | undefined = undefined, persistenceAcked = false, deployOptions?: DeployOptions) {
+	async function handleSave(restart = false, moveFromDir: string | null | undefined = undefined, persistenceAcked = false, deployOptions?: DeployOptions, overwrite: { env?: boolean; compose?: boolean } = {}) {
 		errors = {};
 
 		// Validate compose content (unless file location is needed and we have a path)
@@ -1764,7 +1883,7 @@
 			return;
 		}
 
-		const envId = $currentEnvironment?.id ?? null;
+		const envId = activeEnvId;
 
 		// Check if directory has changed (edit mode only, and not already confirmed)
 		// Use === undefined to distinguish "not checked yet" from "keep files" (empty string)
@@ -1861,20 +1980,37 @@
 				requestBody.forceRecreate = deployOptions.forceRecreate;
 			}
 
-			// Save env files BEFORE compose to ensure deploy reads fresh values
-			// Save raw content to .env file (non-secrets only, comments preserved)
-			const rawEnvResponse = await fetch(
-				appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/env/raw`, envId),
-				{
-					method: 'PUT',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ content: prepared.rawContent })
-				}
-			);
+			const conflictRetry = (file: 'env' | 'compose') => () => handleSave(restart, moveFromDir, true, deployOptions, { ...overwrite, [file]: true });
 
-			if (!rawEnvResponse.ok) {
-				const rawEnvError = await rawEnvResponse.json().catch(() => ({ error: m.stacks_modal_save_env_file_failed() }));
-				throw new Error((typeof rawEnvError.error === 'string' ? rawEnvError.error : rawEnvError.message) || m.stacks_modal_save_env_file_failed());
+			// Save env files BEFORE compose to ensure deploy reads fresh values.
+			// An .env the editor did not change is not written, so an edit made on disk stays.
+			if (savedRawEnv === null || prepared.rawContent !== savedRawEnv) {
+				const rawEnvResponse = await fetch(
+					appendEnvParam(`/api/stacks/${encodeURIComponent(stackName)}/env/raw`, envId),
+					{
+						method: 'PUT',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify({
+							content: prepared.rawContent,
+							expectedHash: overwrite.env ? undefined : (loadedEnvHash ?? undefined)
+						})
+					}
+				);
+
+				if (rawEnvResponse.status === 409) {
+					fileConflict = 'env';
+					fileConflictProceed = conflictRetry('env');
+					return;
+				}
+				if (!rawEnvResponse.ok) {
+					const rawEnvError = await rawEnvResponse.json().catch(() => ({ error: m.stacks_modal_save_env_file_failed() }));
+					throw new Error((typeof rawEnvError.error === 'string' ? rawEnvError.error : rawEnvError.message) || m.stacks_modal_save_env_file_failed());
+				}
+				// No hash means nothing was written (no env file, or no path yet): send it again next time.
+				const rawEnvData = await rawEnvResponse.json().catch(() => null);
+				const writtenHash = typeof rawEnvData?.hash === 'string' ? rawEnvData.hash : null;
+				loadedEnvHash = writtenHash;
+				savedRawEnv = writtenHash === null ? null : prepared.rawContent;
 			}
 
 			// Save secrets to DB (non-secrets live in the .env file written above). Run this
@@ -1908,7 +2044,7 @@
 				secretVars.filter(v => v.key.trim()).map(v => v.key.trim())
 			);
 
-			if (restart) startOutput(m.stacks_modal_output_redeploying({ name: stackName }));
+			if (!overwrite.compose && loadedComposeHash) requestBody.expectedHash = loadedComposeHash;
 
 			// Save compose file (with optional paths) - after env so deploy reads fresh .env
 			const response = await fetch(
@@ -1919,6 +2055,12 @@
 					body: JSON.stringify(requestBody)
 				}
 			);
+			if (response.status === 409) {
+				fileConflict = 'compose';
+				fileConflictProceed = conflictRetry('compose');
+				return;
+			}
+			if (restart) startOutput(m.stacks_modal_output_redeploying({ name: stackName }));
 
 			// When restart=true, response is a job or JSON; when restart=false, it's plain JSON
 			const data = restart
@@ -1933,6 +2075,7 @@
 			if (!response.ok && !data.success) {
 				throw new Error((typeof data.error === 'string' ? data.error : data.message) || m.stacks_modal_save_compose_failed());
 			}
+			if (typeof data.hash === 'string') loadedComposeHash = data.hash;
 			if (data.success === false) {
 				// On the restart path the server persists the compose+env BEFORE deploying,
 				// so a success:false here is a failed DEPLOY, not a failed save -- the content
@@ -2011,6 +2154,7 @@
 		newStackName = '';
 		error = null;
 		loadError = null;
+		loadErrorPath = null;
 		rawEnvContent = '';
 		errors = {};
 		formIcon = null;
@@ -2030,6 +2174,11 @@
 		workingEnvPath = '';
 		originalComposePath = null;
 		originalEnvPath = null;
+		loadedComposeHash = null;
+		loadedEnvHash = null;
+		savedRawEnv = null;
+		fileConflict = null;
+		fileConflictProceed = null;
 		autoComputedComposePath = '';
 		pathSource = null;
 		browsedBaseDirectory = null;
@@ -2062,7 +2211,7 @@
 			// Reset mode to prop values on each open
 			mode = propMode;
 			stackName = propStackName;
-			pathHintEnvId = $currentEnvironment?.id ?? null;
+			pathHintEnvId = activeEnvId;
 			// Clear any compose-validate panel state from a previous open (the modal is
 			// persistently mounted, so $state survives close/reopen - even across envs).
 			validatePanelOpen = false;
@@ -2157,7 +2306,7 @@
 	// Fetch default base path when modal opens or environment changes
 	$effect(() => {
 		if (!open || mode !== 'create') return;
-		const envId = $currentEnvironment?.id ?? null;
+		const envId = activeEnvId;
 		const location = $appSettings.primaryStackLocation;
 		fetchDefaultBasePath(envId, location);
 	});
@@ -2240,20 +2389,27 @@
 							{#if pendingUploadImage}
 								<img src={pendingUploadImage} alt="" class="w-4 h-4 rounded object-cover" />
 							{:else if formIcon}
-								<StackIcon icon={formIcon} {stackName} envId={$currentEnvironment?.id ?? null} class="w-4 h-4 text-zinc-600 dark:text-zinc-300" />
+								<StackIcon icon={formIcon} {stackName} envId={activeEnvId} class="w-4 h-4 text-zinc-600 dark:text-zinc-300" />
 							{:else}
 								<Layers class="w-4 h-4 text-zinc-600 dark:text-zinc-300" />
 							{/if}
 						</button>
 						<div>
-							<Dialog.Title class="text-sm font-semibold text-zinc-800 dark:text-zinc-100">
+							<Dialog.Title class="text-sm font-semibold text-zinc-800 dark:text-zinc-100 flex items-center gap-1.5 flex-wrap">
 								{#if mode === 'create'}
 									{m.stacks_modal_create_title()}
 								{:else}
 									{stackName}
 								{/if}
-								{#if $currentEnvironment}
-									<span class="font-semibold">{m.modalheader_on_env()} <span class="text-amber-600 dark:text-amber-400">{$currentEnvironment.name}</span></span>
+								{#if propMode === 'create' && envChoices.length > 1}
+									<HeaderEnvPicker bind:value={pickedCreateEnvId} choices={envChoices} />
+								{:else if activeEnvName}
+									{@const activeEnvRow = $environments.find((e) => e.id === activeEnvId)}
+									<span class="font-semibold inline-flex items-center gap-1">
+										{m.modalheader_on_env()}
+										{#if activeEnvRow}<EnvironmentIcon icon={activeEnvRow.icon || 'globe'} envId={activeEnvRow.id} class="w-4 h-4 text-amber-600 dark:text-amber-400" />{/if}
+										<span class="text-amber-600 dark:text-amber-400">{activeEnvName}</span>
+									</span>
 								{/if}
 							</Dialog.Title>
 							<Dialog.Description class="text-xs text-zinc-500 dark:text-zinc-400">
@@ -2378,12 +2534,25 @@
 						<span>{m.stacks_modal_loading_compose()}</span>
 					</div>
 				</div>
+			{:else if mode === 'edit' && loadError && (activeTab === 'editor' || activeTab === 'graph')}
+				<div class="flex-1 flex items-center justify-center p-6" data-testid="stack-compose-load-error">
+					<div class="text-center max-w-xl">
+						<div class="w-12 h-12 rounded-full bg-amber-500/10 flex items-center justify-center mx-auto mb-4">
+							<AlertCircle class="w-6 h-6 text-amber-500" />
+						</div>
+						<h3 class="text-lg font-medium mb-2">{m.stacks_modal_load_compose_failed()}</h3>
+						<p class="text-sm text-zinc-500 dark:text-zinc-400 break-words">{loadError}</p>
+						{#if loadErrorPath && !loadError.includes(loadErrorPath)}
+							<code class="mt-2 block text-xs text-zinc-500 break-all">{loadErrorPath}</code>
+						{/if}
+					</div>
+				</div>
 			{:else}
 				<!-- Tags (edit mode: stack has a stable name+env key) -->
 				{#if mode === 'edit' && stackName}
 					<div class="px-6 py-3 border-b border-zinc-200 dark:border-zinc-700 flex items-center gap-2 flex-wrap">
 						<Label class="text-xs text-zinc-500 dark:text-zinc-400">{m.stacks_modal_tags()}</Label>
-						<StackTagsSection {stackName} envId={$currentEnvironment?.id ?? null} />
+						<StackTagsSection {stackName} envId={activeEnvId} />
 					</div>
 				{/if}
 
@@ -2481,8 +2650,8 @@
 									placeholder="/path/to/compose.yaml"
 									copied={composePathCopied}
 									onCopy={() => copyText(workingComposePath, (v) => composePathCopied = v)}
-									onBrowse={readonly ? undefined : openComposeBrowser}
-									onChangeLocation={mode === 'edit' && !needsFileLocation && !readonly ? openChangeLocationBrowser : undefined}
+									onBrowse={readonly || !$canBrowseDockhandHost ? undefined : openComposeBrowser}
+									onChangeLocation={mode === 'edit' && !needsFileLocation && !readonly && $canBrowseDockhandHost ? openChangeLocationBrowser : undefined}
 									defaultText={mode === 'create' ? m.stacks_modal_path_enter_name_above() : m.stacks_modal_path_not_specified()}
 									sourceHint={pathSourceHint}
 								/>
@@ -2497,7 +2666,7 @@
 									placeholder={m.stacks_modal_env_path_placeholder()}
 									copied={envPathCopied}
 									onCopy={() => copyText(displayEnvPath, (v) => envPathCopied = v)}
-									onBrowse={readonly ? undefined : openEnvBrowser}
+									onBrowse={readonly || !$canBrowseDockhandHost ? undefined : openEnvBrowser}
 									defaultText={mode === 'create' ? m.stacks_modal_path_enter_name_above() : m.stacks_modal_path_not_specified()}
 									isSuggested={isEnvPathSuggested}
 								/>
@@ -2539,18 +2708,20 @@
 												<p class="text-xs text-zinc-500 dark:text-zinc-400 mb-4 max-w-sm">
 													{m.stacks_modal_no_compose_selected_hint()}
 												</p>
-												{#if mode === 'edit' && pathHintEnvId && $canAccess('stacks', 'edit')}
+												{#if mode === 'edit' && pathHintEnvId && $canAccess('stacks', 'edit') && $canBrowseDockhandHost}
 													<DetectedComposeFile
 														{stackName}
 														envId={pathHintEnvId}
-														disabled={loading || saving || pathHintEnvId !== $currentEnvironment?.id}
+														disabled={loading || saving || pathHintEnvId !== activeEnvId}
 														onSelect={handleComposeSelect}
 													/>
 												{/if}
+												{#if $canBrowseDockhandHost}
 												<Button variant="outline" size="sm" onclick={openComposeBrowser}>
 													<FolderOpen class="w-4 h-4" />
 													{m.stacks_modal_browse_compose_file()}
 												</Button>
+												{/if}
 												<!-- Info box explaining what happens -->
 												<div class="mt-6 max-w-md flex items-start gap-2.5 text-xs bg-zinc-100 dark:bg-zinc-800/50 border border-zinc-200 dark:border-zinc-700 rounded-md px-3 py-2.5 text-left">
 													<Info class="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
@@ -2703,6 +2874,7 @@
 								containerName={stackName}
 								volumes={stackVolumes}
 								type="stack"
+								environmentId={activeEnvId ?? undefined}
 								onTally={(t) => (backupTally = t)}
 							/>
 						</div>
@@ -2710,7 +2882,7 @@
 						<!-- Deploys tab: shown with a synced compose, or when a read-only /
 						     not-yet-synced stack still has run history to show. -->
 						<div class="flex h-full min-h-0 flex-1 flex-col p-4">
-							<DeploysPanel {stackName} envId={$currentEnvironment?.id ?? null} theme={editorTheme} reloadKey={deploysReloadKey} onTally={(t) => (deploysTally = t)} />
+							<DeploysPanel {stackName} envId={activeEnvId} theme={editorTheme} reloadKey={deploysReloadKey} onTally={(t) => (deploysTally = t)} />
 						</div>
 					{/if}
 				</div>
@@ -2741,7 +2913,7 @@
 						verb={outputVerb}
 						{stackName}
 						stackIcon={formIcon}
-						envId={$currentEnvironment?.id ?? null}
+						envId={activeEnvId}
 						state={outputState}
 						statusLine={outputStatusLine}
 						iconClass="w-3.5 h-3.5"
@@ -2778,6 +2950,12 @@
 					<span class="text-amber-600 dark:text-amber-500">{m.stacks_modal_unsaved_changes()}</span>
 				{:else}
 					{m.stacks_modal_no_changes()}
+				{/if}
+				{#if ownStack && !readonly && mode === 'edit'}
+					<span class="mt-1 flex items-center gap-1.5 max-w-md">
+						<Info class="w-3.5 h-3.5 shrink-0" />
+						{m.stacks_modal_own_stack_deploy_disabled()}
+					</span>
 				{/if}
 			</div>
 
@@ -2822,7 +3000,7 @@
 						</Button>
 						<RedeployPopover
 							stackName={newStackName}
-							envId={$currentEnvironment?.id ?? null}
+							envId={activeEnvId}
 							disabled={saving}
 							triggerVariant="chevron"
 							defaultPull={createStartDefaults.pull}
@@ -2839,7 +3017,7 @@
 					</div>
 				{:else if !readonly}
 					<!-- Edit mode buttons -->
-					<Button variant="outline" class="min-w-24" onclick={() => handleSave(false)} disabled={saving || loading || (needsFileLocation && !workingComposePath.trim())}>
+					<Button variant="outline" class="min-w-24" onclick={() => handleSave(false)} disabled={saving || loading || (needsFileLocation && !workingComposePath.trim()) || !!loadError}>
 						{#if saving && !savingWithRestart}
 							<Loader2 class="w-4 h-4 animate-spin" />
 							{m.stacks_modal_saving()}
@@ -2853,7 +3031,7 @@
 						<Button
 							class="min-w-36 rounded-r-none"
 							onclick={() => handleSave(true, undefined, false, saveRedeployDefaults)}
-							disabled={saving || loading || (needsFileLocation && !workingComposePath.trim())}
+							disabled={ownStack || saving || loading || (needsFileLocation && !workingComposePath.trim()) || !!loadError}
 						>
 							{#if saving && savingWithRestart}
 								<Loader2 class="w-4 h-4 animate-spin" />
@@ -2865,8 +3043,8 @@
 						</Button>
 						<RedeployPopover
 							{stackName}
-							envId={$currentEnvironment?.id ?? null}
-							disabled={saving || loading || (needsFileLocation && !workingComposePath.trim())}
+							envId={activeEnvId}
+							disabled={ownStack || saving || loading || (needsFileLocation && !workingComposePath.trim()) || !!loadError}
 							triggerVariant="chevron"
 							defaultPull={saveRedeployDefaults.pull}
 							defaultBuild={saveRedeployDefaults.build}
@@ -2999,6 +3177,32 @@
 			</Button>
 			<Button variant="outline" size="sm" onclick={confirmPersistenceWarn}>
 				{m.stacks_modal_persistence_use_anyway()}
+			</Button>
+		</div>
+	</Dialog.Content>
+</Dialog.Root>
+
+<!-- A file changed on disk after the stack was opened; saving would overwrite it -->
+<Dialog.Root open={fileConflict !== null} onOpenChange={(open) => { if (!open) cancelFileConflict(); }}>
+	<Dialog.Content class="max-w-lg" data-testid="stack-file-conflict">
+		<Dialog.Header>
+			<Dialog.Title class="flex items-center gap-2">
+				<TriangleAlert class="w-5 h-5 text-amber-500 shrink-0" />
+				{m.stacks_modal_file_conflict_title()}
+			</Dialog.Title>
+		</Dialog.Header>
+		<p class="text-sm text-muted-foreground mt-1">
+			{fileConflict === 'env' ? m.stacks_modal_file_conflict_env() : m.stacks_modal_file_conflict_compose()}
+		</p>
+		<div class="flex justify-end gap-1.5 mt-4">
+			<Button variant="ghost" size="sm" onclick={cancelFileConflict}>
+				{m.stacks_modal_file_conflict_cancel()}
+			</Button>
+			<Button variant="default" size="sm" onclick={reloadConflictedFile}>
+				{m.stacks_modal_file_conflict_reload()}
+			</Button>
+			<Button variant="outline" size="sm" onclick={confirmFileConflict}>
+				{m.stacks_modal_file_conflict_overwrite()}
 			</Button>
 		</div>
 	</Dialog.Content>

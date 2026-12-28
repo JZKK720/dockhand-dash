@@ -9,7 +9,7 @@
 	import { getProviderIcon } from '$lib/components/provider-icons';
 	import { providerTypeLabel } from '../../routes/settings/secrets/ProviderModal.svelte';
 	import { effectiveMissing, isInlineProviderRef } from '$lib/utils/invault-markers';
-	import { parseRawContent, generateRawContent, keysInRawContent, mergeParsedIntoVariables, mergeVariablesIntoRawContent, textEditorContent as deriveTextEditorContent, injectedKeysNeedCollapse } from '$lib/utils/env-panel-core';
+	import { parseRawContent, keysInRawContent, mergeParsedIntoVariables, rawContentForSave, textEditorContent as deriveTextEditorContent, injectedKeysNeedCollapse } from '$lib/utils/env-panel-core';
 	import { m } from '$lib/paraglide/messages.js';
 
 	interface Props {
@@ -128,13 +128,14 @@
 	 * Sync variables with rawContent after initial load.
 	 * Pass the loaded data directly to avoid timing issues with bindable props.
 	 * Merges: secrets from loadedVars (DB) + non-secrets from loadedRaw (file).
+	 * Returns the text a save of this untouched state would write, to tell edits apart.
 	 */
-	export function syncAfterLoad(loadedVars: EnvVar[], loadedRaw: string) {
+	export function syncAfterLoad(loadedVars: EnvVar[], loadedRaw: string): string {
 		if (!loadedRaw.trim()) {
 			// No raw content from file - just set variables; text view renders them as text
 			variables = loadedVars;
 			rawContent = '';
-			return;
+			return rawContentForSave(rawContent, variables);
 		}
 
 		const { vars: rawVars } = parseRawContent(loadedRaw);
@@ -149,6 +150,7 @@
 		// Set both at once to avoid any intermediate states
 		variables = [...rawVars, ...newNonSecrets, ...secrets];
 		rawContent = loadedRaw;
+		return rawContentForSave(rawContent, variables);
 	}
 
 
@@ -157,17 +159,7 @@
 	 * Preserves comments and formatting. Secrets are excluded.
 	 */
 	function syncVariablesToRaw() {
-		const nonSecretVars = variables.filter(v => v.key.trim() && !v.isSecret);
-
-		// If no raw content exists, generate fresh
-		if (!rawContent.trim()) {
-			if (nonSecretVars.length > 0) {
-				rawContent = generateRawContent(nonSecretVars);
-			}
-			return;
-		}
-
-		rawContent = mergeVariablesIntoRawContent(rawContent, variables);
+		rawContent = rawContentForSave(rawContent, variables);
 	}
 
 	/**
@@ -443,7 +435,7 @@
 			<div class="flex items-start gap-2 px-2.5 py-2 rounded bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50">
 				<Info class="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
 				<p class="text-xs text-amber-700 dark:text-amber-300">
-					{m.stackenv_providerref_before()} (<code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">op://</code>, <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">keepass://</code>, <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">azurekv://</code>, <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">pass://</code>) {m.stackenv_providerref_resolved()} <strong>{m.stackenv_providerref_here()}</strong>{m.stackenv_providerref_here_after()} <strong>{m.stackenv_providerref_not()}</strong> {m.stackenv_providerref_not_after()} <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">environment:</code> {m.stackenv_providerref_block()} <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">${'{VAR}'}</code> {m.stackenv_providerref_instead()}
+					{m.stackenv_providerref_before()} (<code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">op://</code>, <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">keepass://</code>, <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">azurekv://</code>, <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">pass://</code>, <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">bws://</code>, <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">bwv://</code>) {m.stackenv_providerref_resolved()} <strong>{m.stackenv_providerref_here()}</strong>{m.stackenv_providerref_here_after()} <strong>{m.stackenv_providerref_not()}</strong> {m.stackenv_providerref_not_after()} <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">environment:</code> {m.stackenv_providerref_block()} <code class="bg-amber-100 dark:bg-amber-800/40 px-1 rounded">${'{VAR}'}</code> {m.stackenv_providerref_instead()}
 				</p>
 			</div>
 		{/if}

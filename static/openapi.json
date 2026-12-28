@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Dockhand API",
-    "version": "1.0.57",
+    "version": "1.0.62",
     "description": "Auto-generated from src/routes/**/+server.ts by scripts/generate-openapi.ts. Path, HTTP method, tag, and auth requirement are derived automatically from the route tree and hooks.server.ts PUBLIC_PATHS. Parameters, response status codes, and request body fields are additionally auto-detected from each handler’s own source (query params via url.searchParams, status codes via status:/error(), body fields via destructuring) — adding a new endpoint therefore requires ZERO manual spec edits to show up with real params/responses. An optional, additive `@openapi` JSDoc annotation on a handler replaces the generic auto-descriptions with hand-written summaries, exact types, and examples."
   },
   "servers": [
@@ -34,6 +34,9 @@
     },
     {
       "name": "config-sets"
+    },
+    {
+      "name": "container-events"
     },
     {
       "name": "container-icons"
@@ -2808,7 +2811,7 @@
             "description": "Authentication required (auth is enabled and the caller is not authenticated)"
           },
           "403": {
-            "description": "Permission denied (missing settings:edit)"
+            "description": "Permission denied (caller is not an administrator)"
           },
           "500": {
             "description": "Failed to update the auth settings"
@@ -3198,7 +3201,7 @@
             }
           },
           "403": {
-            "description": "Permission denied, or no access to the environment"
+            "description": "Permission denied in this environment, or no access to it"
           },
           "500": {
             "description": "Failed to get auto-update setting"
@@ -3283,8 +3286,11 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid cron expression, or unknown vulnerability criteria"
+          },
           "403": {
-            "description": "Permission denied, or no access to the environment"
+            "description": "Permission denied in this environment, or no access to it"
           },
           "500": {
             "description": "Failed to save auto-update setting"
@@ -3380,7 +3386,7 @@
             }
           },
           "403": {
-            "description": "Permission denied, or no access to the environment"
+            "description": "Permission denied in this environment, or no access to it"
           },
           "500": {
             "description": "Failed to delete auto-update setting"
@@ -3462,7 +3468,7 @@
             "description": "Invalid input — missing destinationId/targetName, invalid targetName, invalid cron expression, invalid retention, or a local repository paired with a remote environment / non-backupable stack"
           },
           "403": {
-            "description": "Access denied to the requested environment (enterprise)"
+            "description": "Access denied to the requested environment, or no backups:manage in it (enterprise)"
           },
           "500": {
             "description": "Failed to create the backup configuration (persistence error)"
@@ -4032,7 +4038,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Permission denial (403, \"backups:manage\") is produced by the shared requireBackups route guard.",
+        "description": "Permission denial (403) is produced by the shared route guards - backups:manage, needed in every environment whose configs use this destination (enterprise).",
         "requestBody": {
           "required": true,
           "content": {
@@ -4129,7 +4135,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Permission denial (403, \"backups:manage\") is produced by the shared requireBackups route guard."
+        "description": "Permission denial (403) is produced by the shared route guards - backups:manage, needed in every environment whose configs use this destination (enterprise)."
       }
     },
     "/api/backup/destinations/{id}/init": {
@@ -4172,7 +4178,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Permission denial (403, \"backups:manage\") is produced by the shared requireBackups route guard."
+        "description": "Permission denial (403) is produced by the shared route guards - backups:manage, needed in every environment whose configs use this destination (enterprise)."
       }
     },
     "/api/backup/destinations/{id}/rotate-key": {
@@ -4218,7 +4224,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Permission denial (403, \"backups:manage\") is produced by the shared requireBackups route guard.",
+        "description": "Permission denial (403) is produced by the shared route guards - backups:manage, needed in every environment whose configs use this destination (enterprise).",
         "requestBody": {
           "required": true,
           "content": {
@@ -4272,9 +4278,6 @@
           "400": {
             "description": "Invalid input — invalid destination id, or an unknown task name (must be one of unlock, check, prune, stats, repair-index, repair-snapshots)"
           },
-          "403": {
-            "description": "No access to an environment whose configs use this destination (enterprise)"
-          },
           "404": {
             "description": "Destination not found"
           }
@@ -4287,7 +4290,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Permission denial (403, \"backups:manage\") is produced by the shared requireBackups route guard. Streamed via createJobResponse — a task failure never surfaces as an HTTP 500; it comes back as a 200 with a failed job result (JSON-preferring callers) or a job/SSE 'result' event with success:false (streaming callers).",
+        "description": "Permission denial (403) is produced by the shared route guards - backups:manage, needed in every environment whose configs use this destination (enterprise). Streamed via createJobResponse — a task failure never surfaces as an HTTP 500; it comes back as a 200 with a failed job result (JSON-preferring callers) or a job/SSE 'result' event with success:false (streaming callers).",
         "requestBody": {
           "required": true,
           "content": {
@@ -4599,6 +4602,9 @@
                     }
                   },
                   "restoreSecrets": {
+                    "type": "boolean"
+                  },
+                  "keepGitLink": {
                     "type": "boolean"
                   },
                   "skipStackFiles": {
@@ -5442,10 +5448,34 @@
                       "date": {
                         "type": "string"
                       },
+                      "comingSoon": {
+                        "type": "boolean"
+                      },
+                      "imageTag": {
+                        "type": "string"
+                      },
+                      "upgradeNotes": {
+                        "type": "string"
+                      },
                       "changes": {
                         "type": "array",
                         "items": {
-                          "type": "string"
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string"
+                            },
+                            "text": {
+                              "type": "string"
+                            },
+                            "docs": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "text"
+                          ]
                         }
                       }
                     },
@@ -5458,8 +5488,13 @@
                   {
                     "version": "1.0.39",
                     "date": "2026-06-01",
+                    "imageTag": "fnsys/dockhand:v1.0.39",
                     "changes": [
-                      "Fixed image export streaming"
+                      {
+                        "type": "fix",
+                        "text": "image export streams large images (#123)",
+                        "docs": "images"
+                      }
                     ]
                   }
                 ]
@@ -5467,7 +5502,8 @@
             }
           }
         },
-        "security": []
+        "security": [],
+        "description": "A release with behaviour changes to check before updating carries `upgradeNotes`, the markdown of its section in the bundled upgrade notes."
       }
     },
     "/api/config-sets": {
@@ -6450,6 +6486,33 @@
         ]
       }
     },
+    "/api/container-events": {
+      "get": {
+        "operationId": "get_api_container-events",
+        "tags": [
+          "container-events"
+        ],
+        "summary": "Stream container changes (start, stop, pause, remove, health, ...) from every environment where the caller may view containers, over Server-Sent Events",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events stream (text/event-stream) emitting connected, heartbeat and change events"
+          },
+          "403": {
+            "description": "Permission denied (requires the containers:view permission)"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Fed by the server-side event collection that also records Activity, so one stream covers all environments, edge included. `connected` carries `pollEnvIds`, the environments with no live events (collection off), which a list has to poll instead. Each `change` event carries `{envId, containerId, action}`; lists refetch the named environment. A `heartbeat` keeps proxies from closing the connection."
+      }
+    },
     "/api/container-icons": {
       "get": {
         "operationId": "get_api_container-icons",
@@ -6976,7 +7039,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "description": "When the environment's Docker daemon cannot be reached the list is empty and the response carries the header X-Dockhand-Env-Error: unreachable, so a client can tell an unreachable host from one with no containers."
       },
       "post": {
         "operationId": "post_api_containers",
@@ -7192,7 +7256,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The raw Docker inspect object for the container"
+            "description": "The raw Docker inspect object for the container. For a non-admin, the env values of Dockhand's own container are masked"
           },
           "403": {
             "description": "Permission denied, or (enterprise) no access to the requested environment"
@@ -7276,6 +7340,9 @@
           "404": {
             "description": "Container not found"
           },
+          "409": {
+            "description": "The container is the Dockhand container itself"
+          },
           "500": {
             "description": "Failed to remove the container"
           }
@@ -7319,7 +7386,7 @@
         ],
         "responses": {
           "200": {
-            "description": "compose keeps only user-set env; composeFullEnv keeps every env var (incl. image-inherited); stackProject is the compose project the container already belongs to, or null",
+            "description": "compose keeps only user-set env; composeFullEnv keeps every env var (incl. image-inherited); stackProject is the compose project the container already belongs to, or null. For a non-admin, the env values of Dockhand's own container are masked",
             "content": {
               "application/json": {
                 "schema": {
@@ -7440,7 +7507,7 @@
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Permission denied"
+            "description": "Permission denied, or the target is Dockhand's own container and the caller is not an administrator"
           },
           "500": {
             "description": "Failed to create the exec instance"
@@ -7544,7 +7611,7 @@
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Permission denied"
+            "description": "Permission denied, or the target is Dockhand's own container and the caller is not an administrator"
           },
           "500": {
             "description": "Failed to run the command"
@@ -7645,7 +7712,7 @@
             "description": "Directory listing (entries with name, type, size and permission metadata)"
           },
           "403": {
-            "description": "Permission denied (needs containers:exec)"
+            "description": "Permission denied (needs containers:exec), or the target is Dockhand's own container and the caller is not an administrator"
           },
           "404": {
             "description": "Container not found"
@@ -7732,7 +7799,7 @@
             "description": "Path or mode missing, an invalid chmod mode, or the container is not running"
           },
           "403": {
-            "description": "Permission denied, read-only file system, or operation not permitted"
+            "description": "Permission denied, read-only file system, or operation not permitted, or the target is Dockhand's own container and the caller is not an administrator"
           },
           "404": {
             "description": "Path not found"
@@ -7849,7 +7916,7 @@
             "description": "Path or owner missing, an invalid owner spec, or the container is not running"
           },
           "403": {
-            "description": "Permission denied, read-only file system, or operation not permitted"
+            "description": "Permission denied, read-only file system, or operation not permitted, or the target is Dockhand's own container and the caller is not an administrator"
           },
           "404": {
             "description": "Path not found"
@@ -7965,7 +8032,7 @@
             "description": "Path is missing, the target is a directory, or the container is not running"
           },
           "403": {
-            "description": "Permission denied to read the file (needs containers:exec)"
+            "description": "Permission denied to read the file (needs containers:exec), or the target is Dockhand's own container and the caller is not an administrator"
           },
           "404": {
             "description": "File not found"
@@ -8052,7 +8119,7 @@
             "description": "Path is missing, content is missing/not a string, or the container is not running"
           },
           "403": {
-            "description": "Permission denied, or the target file system is read-only"
+            "description": "Permission denied, or the target file system is read-only, or the target is Dockhand's own container and the caller is not an administrator"
           },
           "404": {
             "description": "Target directory not found"
@@ -8165,7 +8232,7 @@
             "description": "Path missing, type not \"file\" or \"directory\", or the container is not running"
           },
           "403": {
-            "description": "Permission denied"
+            "description": "Permission denied, or the target is Dockhand's own container and the caller is not an administrator"
           },
           "404": {
             "description": "Parent directory not found"
@@ -8284,7 +8351,7 @@
             "description": "Path missing, a refused critical-path delete, a non-empty directory, or the container is not running"
           },
           "403": {
-            "description": "Permission denied, or read-only file system"
+            "description": "Permission denied, or read-only file system, or the target is Dockhand's own container and the caller is not an administrator"
           },
           "404": {
             "description": "Path not found"
@@ -8356,7 +8423,7 @@
             "description": "Path is missing"
           },
           "403": {
-            "description": "Permission denied (requires containers:exec, like reading a file)"
+            "description": "Permission denied (requires containers:exec, like reading a file), or the target is Dockhand's own container and the caller is not an administrator"
           },
           "404": {
             "description": "File not found"
@@ -8438,7 +8505,7 @@
             "description": "oldPath or newPath missing, or the container is not running"
           },
           "403": {
-            "description": "Permission denied, or read-only file system"
+            "description": "Permission denied, or read-only file system, or the target is Dockhand's own container and the caller is not an administrator"
           },
           "404": {
             "description": "Source path not found"
@@ -8564,7 +8631,7 @@
             "description": "Target path missing, or no files provided"
           },
           "403": {
-            "description": "Permission denied to write to the path"
+            "description": "Permission denied to write to the path, or the target is Dockhand's own container and the caller is not an administrator"
           },
           "404": {
             "description": "Target directory not found"
@@ -8629,7 +8696,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The raw Docker inspect object for the container"
+            "description": "The raw Docker inspect object for the container. For a non-admin, the env values of Dockhand's own container are masked"
           },
           "403": {
             "description": "Permission denied"
@@ -8865,6 +8932,9 @@
           },
           "403": {
             "description": "Permission denied"
+          },
+          "409": {
+            "description": "The container is the Dockhand container itself"
           },
           "500": {
             "description": "Failed to pause the container"
@@ -9136,7 +9206,7 @@
             }
           },
           "403": {
-            "description": "Permission denied, or (enterprise) no access to the requested environment"
+            "description": "Permission denied, or (enterprise) no access to the requested environment, or the target is Dockhand's own container and the caller is not an administrator"
           }
         },
         "security": [
@@ -9393,6 +9463,9 @@
           "404": {
             "description": "Container not found"
           },
+          "409": {
+            "description": "The container is the Dockhand container itself"
+          },
           "500": {
             "description": "Failed to stop the container"
           }
@@ -9643,6 +9716,9 @@
           "404": {
             "description": "Container not found"
           },
+          "409": {
+            "description": "The container is the Dockhand container itself"
+          },
           "500": {
             "description": "Failed to update the container (e.g. the image pull or recreation failed)"
           }
@@ -9655,7 +9731,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "The body carries the container create-options (image, name, env, ports, volumes, …) alongside the two control flags below; `repullImage` pulls the image before recreation and `startAfterUpdate` starts the new container once created.",
+        "description": "The body carries the container create-options (image, name, env, ports, volumes, …) alongside the two control flags below; `repullImage` pulls the image before recreation and `startAfterUpdate` starts the new container once created. A field left out keeps its current value; `null` clears it, so `networkIpv4Address: null` drops a static address on the primary network.",
         "requestBody": {
           "required": true,
           "content": {
@@ -9674,6 +9750,12 @@
                   },
                   "startAfterUpdate": {
                     "type": "boolean"
+                  },
+                  "networkIpv4Address": {
+                    "type": "string"
+                  },
+                  "networkIpv6Address": {
+                    "type": "string"
                   }
                 }
               },
@@ -10650,7 +10732,7 @@
         ],
         "responses": {
           "200": {
-            "description": "text/event-stream SSE stream (\"stat\" events per container with {id,name,cpuPercent,memoryUsage,memoryRaw,memoryCache,memoryLimit,memoryPercent,networkRx,networkTx,blockRead,blockWrite}, an \"error\" event on environment-not-found, then a final \"done\" event)"
+            "description": "text/event-stream SSE stream (\"stat\" events per container with {id,name,stack,cpuPercent,memoryUsage,memoryRaw,memoryCache,memoryLimit,memoryPercent,networkRx,networkTx,blockRead,blockWrite}, an \"error\" event on environment-not-found, then a final \"done\" event)"
           },
           "403": {
             "description": "Permission denied"
@@ -11290,7 +11372,7 @@
             "description": "Invalid name, invalid connectionType, or host missing for direct/hawser-standard"
           },
           "403": {
-            "description": "Permission denied (RBAC 'environments:create' missing)"
+            "description": "Permission denied (RBAC 'environments:create' missing, or a non-admin under Enterprise RBAC)"
           },
           "409": {
             "description": "An environment with this name already exists"
@@ -11452,7 +11534,7 @@
         "tags": [
           "environments"
         ],
-        "summary": "Update an environment; renaming also renames its on-disk stacks/git-repos directories",
+        "summary": "Update an environment; renaming also renames its on-disk stacks/git-repos directories and repoints the stack paths stored under them",
         "parameters": [
           {
             "name": "id",
@@ -11527,7 +11609,7 @@
             "description": "Environment not found"
           },
           "409": {
-            "description": "Rename target directory already exists, or the on-disk rename failed (e.g. EXDEV across filesystems)"
+            "description": "Another environment already has the new name, the rename target directory already exists, or the on-disk rename failed (e.g. EXDEV across filesystems)"
           },
           "500": {
             "description": "Unexpected error while updating the environment"
@@ -11659,6 +11741,280 @@
           },
           "500": {
             "description": "Environment name is empty/whitespace (refuses to delete to avoid an unsafe directory cleanup), or an unexpected error"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/environments/{id}/build-cache-prune": {
+      "get": {
+        "operationId": "get_api_environments_id_build-cache-prune",
+        "tags": [
+          "environments"
+        ],
+        "summary": "Get the automatic build-cache-prune schedule settings for an environment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Environment id (from GET /api/environments)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "settings": {
+                      "type": "object",
+                      "properties": {
+                        "enabled": {
+                          "type": "boolean"
+                        },
+                        "cronExpression": {
+                          "type": "string"
+                        },
+                        "pruneMode": {
+                          "type": "string"
+                        },
+                        "until": {
+                          "type": "string"
+                        },
+                        "reservedSpace": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "enabled",
+                        "cronExpression",
+                        "pruneMode"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "settings"
+                  ]
+                },
+                "example": {
+                  "settings": {
+                    "enabled": false,
+                    "cronExpression": "0 3 * * 0",
+                    "pruneMode": "dangling"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied (RBAC 'environments:view' missing in this environment)"
+          },
+          "404": {
+            "description": "Environment not found"
+          },
+          "500": {
+            "description": "Unexpected error while loading the settings"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "operationId": "post_api_environments_id_build-cache-prune",
+        "tags": [
+          "environments"
+        ],
+        "summary": "Save the automatic build-cache-prune schedule for an environment (registers/unregisters the croner job)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Environment id (from GET /api/environments)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "settings": {
+                      "type": "object",
+                      "properties": {
+                        "enabled": {
+                          "type": "boolean"
+                        },
+                        "cronExpression": {
+                          "type": "string"
+                        },
+                        "pruneMode": {
+                          "type": "string"
+                        },
+                        "until": {
+                          "type": "string"
+                        },
+                        "reservedSpace": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "enabled",
+                        "cronExpression",
+                        "pruneMode"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "settings"
+                  ]
+                },
+                "example": {
+                  "success": true,
+                  "settings": {
+                    "enabled": true,
+                    "cronExpression": "string",
+                    "pruneMode": "string",
+                    "until": "string",
+                    "reservedSpace": 0
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid cron expression"
+          },
+          "403": {
+            "description": "Permission denied (RBAC 'environments:edit' missing in this environment)"
+          },
+          "404": {
+            "description": "Environment not found"
+          },
+          "500": {
+            "description": "Unexpected error while saving the settings"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "cronExpression": {
+                    "type": "string"
+                  },
+                  "pruneMode": {
+                    "type": "string"
+                  },
+                  "until": {
+                    "type": "string"
+                  },
+                  "reservedSpace": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "example": {
+                "enabled": true,
+                "cronExpression": "0 3 * * 0",
+                "pruneMode": "dangling",
+                "until": "336h"
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_api_environments_id_build-cache-prune",
+        "tags": [
+          "environments"
+        ],
+        "summary": "Immediately run a build cache prune for an environment (outside its schedule)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Environment id (from GET /api/environments)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "success"
+                  ]
+                },
+                "example": {
+                  "success": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The prune operation itself failed (Docker error)"
+          },
+          "403": {
+            "description": "Permission denied (RBAC 'environments:edit' missing in this environment)"
+          },
+          "404": {
+            "description": "Environment not found"
+          },
+          "500": {
+            "description": "Unexpected error while triggering the prune"
           }
         },
         "security": [
@@ -11863,6 +12219,9 @@
         "responses": {
           "200": {
             "description": "Binary image/webp response body, Cache-Control public max-age=3600"
+          },
+          "403": {
+            "description": "Caller lacks the environments:view permission, or is denied access to this environment"
           },
           "404": {
             "description": "No custom icon set for this environment"
@@ -13400,7 +13759,7 @@
             }
           },
           "403": {
-            "description": "Permission denied (RBAC 'environments:view' missing)"
+            "description": "Permission denied (RBAC 'environments:view' missing in this environment)"
           },
           "404": {
             "description": "Environment not found"
@@ -13503,10 +13862,10 @@
             }
           },
           "400": {
-            "description": "Minimum image age must be a whole number from 0 to 720 hours"
+            "description": "Minimum image age must be a whole number from 0 to 720 hours, an invalid cron expression, or unknown vulnerability criteria"
           },
           "403": {
-            "description": "Permission denied (RBAC 'environments:edit' missing)"
+            "description": "Permission denied (RBAC 'environments:edit' missing in this environment)"
           },
           "404": {
             "description": "Environment not found"
@@ -13760,10 +14119,10 @@
             }
           },
           "400": {
-            "description": "Host is required for direct/hawser-standard connection types"
+            "description": "Host is required for direct/hawser-standard connection types, the protocol is not http or https, the port is out of range, or the host is not a plain hostname or IP address"
           },
           "403": {
-            "description": "The caller cannot access the environment named by environmentId"
+            "description": "The caller lacks environments:create and environments:edit, or cannot access, or lacks environments:edit on, the environment named by environmentId"
           }
         },
         "security": [
@@ -13774,7 +14133,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Pass environmentId to fall back to that saved environment's stored secrets (hawserToken, tlsKey) for any secret field left blank in the body, so Test connection works when editing without re-entering the token.",
+        "description": "Pass environmentId to fall back to that saved environment's stored secrets (hawserToken, tlsKey) for any secret field left blank in the body, so Test connection works when editing without re-entering the token. Needs environments:edit on that environment, and the stored secrets are only reused while host, port and protocol match the saved ones.",
         "requestBody": {
           "required": true,
           "content": {
@@ -13842,17 +14201,20 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer"
+              "type": "string"
             },
-            "description": "Environment id — without it, an \"info\" SSE message is sent and the stream ends (from GET /api/environments)"
+            "description": "Environment id, or a comma-separated list of ids (the multi-environment view: one stream for all of them, each \"docker\" event then carries envId) - without it, an \"info\" SSE message is sent and the stream ends (from GET /api/environments)"
           }
         ],
         "responses": {
           "200": {
-            "description": "text/event-stream SSE stream (\"connected\", \"heartbeat\" every 5s, \"docker\" events with {type,action,actor,time,timeNano}, or an \"error\"/\"info\" event for edge environments, missing/unknown environment, or a lost Docker connection)"
+            "description": "text/event-stream SSE stream (\"connected\", \"heartbeat\" every 5s, \"docker\" events with {type,action,actor,time,timeNano}, or an \"error\"/\"info\" event for edge environments, missing/unknown environment, or a lost Docker connection; with a list, per-environment \"env-error\" {envId,message} while that daemon is retried and \"env-skip\" {envId} for edge environments)"
+          },
+          "400": {
+            "description": "The environment list is malformed, empty, or longer than 500"
           },
           "403": {
-            "description": "Permission denied, or no access to the environment"
+            "description": "Permission denied (activity:view on the environment, or on none of the listed ones), or no access to the environment; listed environments the caller may not watch are left out of the stream"
           }
         },
         "security": [
@@ -15044,7 +15406,7 @@
         "tags": [
           "git"
         ],
-        "summary": "Deploy the compose stack(s) defined in a git repository (clones/pulls, then runs docker compose)",
+        "summary": "Deploy the repository's compose file as one stack named after the repository (clones/pulls, then runs docker compose)",
         "parameters": [
           {
             "name": "id",
@@ -15085,7 +15447,7 @@
             "description": "The id path segment is not a valid integer"
           },
           "403": {
-            "description": "Caller lacks the git:edit permission"
+            "description": "Caller lacks git:edit, or stacks:create and stacks:start on the repository's environment, or access to that environment (an Enterprise non-admin needs the repository to have one)"
           },
           "404": {
             "description": "No repository exists with that ID"
@@ -15439,7 +15801,7 @@
             "description": "Invalid stack name, or secretProviderId is not a number/null"
           },
           "403": {
-            "description": "Permission denied (needs stacks:create; binding a secret provider also needs secrets:view)"
+            "description": "Permission denied (needs stacks:create; binding a secret provider also needs secrets:view), or the environment is missing or out of scope (Enterprise non-admin)"
           },
           "409": {
             "description": "A stack with this name already exists in the environment"
@@ -15456,6 +15818,7 @@
             "bearerAuth": []
           }
         ],
+        "description": "With `url` instead of `repositoryId`, a repository record named after the stack (or `repoName`) is created; when a record with that name that no stack uses points at the same URL and credential (for example left by a deleted stack), it is reused and a different `branch` becomes the stack's own branch; a record with that name in use or for another URL makes the new one `<name>-2`, `<name>-3` and so on.",
         "requestBody": {
           "required": true,
           "content": {
@@ -15471,6 +15834,27 @@
                   },
                   "repositoryId": {
                     "type": "integer"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "branch": {
+                    "type": "string"
+                  },
+                  "credentialId": {
+                    "type": "integer"
+                  },
+                  "repoName": {
+                    "type": "string"
+                  },
+                  "composePath": {
+                    "type": "string"
+                  },
+                  "envFilePath": {
+                    "type": "string"
+                  },
+                  "contextDir": {
+                    "type": "string"
                   },
                   "secretProviderId": {
                     "type": "integer"
@@ -15493,6 +15877,13 @@
                 "stackName": "string",
                 "environmentId": 0,
                 "repositoryId": 0,
+                "url": "string",
+                "branch": "string",
+                "credentialId": 0,
+                "repoName": "string",
+                "composePath": "string",
+                "envFilePath": "string",
+                "contextDir": "string",
                 "secretProviderId": 0,
                 "webhookEnabled": true,
                 "webhookSecret": "string",
@@ -15729,13 +16120,22 @@
         ],
         "responses": {
           "200": {
-            "description": "Deployment started — either a jobId to poll or a streamed SSE deploy log",
+            "description": "A jobId to poll, or with Accept: application/json the deploy result",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
                     "jobId": {
+                      "type": "string"
+                    },
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    },
+                    "error": {
                       "type": "string"
                     }
                   }
@@ -15746,11 +16146,17 @@
               }
             }
           },
+          "400": {
+            "description": "expectedCommit is not 7 to 40 lowercase hex characters"
+          },
           "403": {
             "description": "Caller lacks the stacks:start permission for the stack's environment"
           },
           "404": {
             "description": "No git stack exists with that ID"
+          },
+          "409": {
+            "description": "With Accept: application/json, the branch moved past expectedCommit or its tip could not be read (currentCommit null); nothing was deployed. Body {success:false, error, reviewOutdated:true, currentCommit}"
           }
         },
         "security": [
@@ -15761,7 +16167,25 @@
             "bearerAuth": []
           }
         ],
-        "description": "Clients sending `Accept: application/json` get a synchronous, buffered SSE-as-JSON result; otherwise a jobId is returned immediately and progress is delivered out-of-band."
+        "description": "Clients sending `Accept: application/json` wait for the deploy and get its result, `{success, output, error}` as from POST /api/git/stacks/{id}/deploy; otherwise a jobId is returned immediately and progress is delivered out-of-band. An optional `expectedCommit` (the commit a change review showed) makes the deploy refuse, with nothing changed, when the branch tip has moved past it: the result carries `reviewOutdated: true` and `currentCommit`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedCommit": {
+                    "type": "string"
+                  }
+                }
+              },
+              "example": {
+                "expectedCommit": "4f1fe9c4e"
+              }
+            }
+          }
+        }
       }
     },
     "/api/git/stacks/{id}/detach": {
@@ -15984,6 +16408,169 @@
             }
           }
         }
+      }
+    },
+    "/api/git/stacks/{id}/review": {
+      "get": {
+        "operationId": "get_api_git_stacks_id_review",
+        "tags": [
+          "git"
+        ],
+        "summary": "Review a git stack's pending changes (deployed commit vs branch tip) without deploying",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Git stack ID (from GET /api/git/stacks)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "state": {
+                      "type": "string"
+                    },
+                    "branch": {
+                      "type": "string"
+                    },
+                    "deployedCommit": {
+                      "type": "string"
+                    },
+                    "availableCommit": {
+                      "type": "string"
+                    },
+                    "paths": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "baseDir": {
+                      "type": "string"
+                    },
+                    "hostDir": {
+                      "type": "string"
+                    },
+                    "agentEnvironment": {
+                      "type": "string"
+                    },
+                    "composePath": {
+                      "type": "string"
+                    },
+                    "envFilePath": {
+                      "type": "string"
+                    },
+                    "hostFiles": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {}
+                      }
+                    },
+                    "envFileOutside": {
+                      "type": "string"
+                    },
+                    "commits": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {}
+                      }
+                    },
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {}
+                      }
+                    },
+                    "truncatedFiles": {
+                      "type": "integer"
+                    },
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ]
+                },
+                "example": {
+                  "state": "changes",
+                  "branch": "main",
+                  "deployedCommit": "3f1c0e5b9d2a4c6e8f0a1b2c3d4e5f6a7b8c9d0e",
+                  "availableCommit": "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b",
+                  "paths": [
+                    "shared",
+                    "staging/staging.env"
+                  ],
+                  "baseDir": "shared",
+                  "hostDir": "/app/data/stacks/prod/web",
+                  "hostFiles": [
+                    {
+                      "path": "shared/compose.yml",
+                      "hostPath": "compose.yml",
+                      "size": 15,
+                      "executable": false,
+                      "symlink": false
+                    }
+                  ],
+                  "envFileOutside": "staging/staging.env",
+                  "commits": [
+                    {
+                      "sha": "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b",
+                      "shortSha": "9a8b7c6",
+                      "author": "Jan",
+                      "date": "2026-12-09T10:00:00+01:00",
+                      "subject": "bump web image"
+                    }
+                  ],
+                  "files": [
+                    {
+                      "path": "shared/compose.yml",
+                      "status": "modified",
+                      "binary": false,
+                      "tooLarge": false,
+                      "oldContent": "image: web:1.0\n",
+                      "newContent": "image: web:1.1\n"
+                    }
+                  ],
+                  "truncatedFiles": 0
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid git stack ID"
+          },
+          "403": {
+            "description": "Caller lacks the stacks:view permission for the stack's environment, or the environment is out of scope"
+          },
+          "404": {
+            "description": "No git stack exists with that ID"
+          },
+          "500": {
+            "description": "Failed to review the changes"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Fetches the stack's branch into its existing clone without moving HEAD, then compares the last deployed commit with the branch tip, limited to the paths the stack uses (context directory or compose directory, the compose file and the additional env file). Returns the commits, per changed file its status and full old/new content for a diff view, and `hostFiles`: every file the branch tip puts in the stack directory, with its path there; `hostDir` is that directory on the Dockhand host, used by a local environment, and `agentEnvironment` names the Hawser environment whose agent receives the files and writes them on its own host (null for a local environment). `composePath` and `envFilePath` are the stack's compose file and additional env file as repository paths, matching the `path` of the changed files. An additional env file outside the copied directory is named in `envFileOutside`. Nothing is deployed and the next sync still diffs from the deployed commit. `state` is `changes` or `up-to-date`, `not-synced` when there is no clone, `busy` while a sync runs, and `error` (with `error`) when the fetch or a git command fails; all are HTTP 200. File contents can include values from env files in the repository, the same data POST /api/git/stacks/{id}/env-files returns."
       }
     },
     "/api/git/stacks/{id}/sync": {
@@ -16511,6 +17098,9 @@
           "200": {
             "description": "Successful response"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
           "426": {
             "description": "This endpoint requires a WebSocket upgrade (ws:// or wss://)"
           }
@@ -17025,6 +17615,9 @@
           },
           "400": {
             "description": "The ref is not a valid selfh.st reference"
+          },
+          "401": {
+            "description": "Not authenticated"
           }
         },
         "security": [
@@ -17073,6 +17666,9 @@
           },
           "400": {
             "description": "The request body is missing a refs array"
+          },
+          "401": {
+            "description": "Not authenticated"
           }
         },
         "security": [
@@ -17126,6 +17722,9 @@
           "200": {
             "description": "The raw selfh.st index.json array (application/json)"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
           "503": {
             "description": "The manifest is unavailable (never cached and the upstream fetch failed)"
           }
@@ -17161,7 +17760,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Array of images (empty if no env is specified or the Docker connection fails)",
+            "description": "Array of images (empty if no env is specified or the Docker connection fails); when the daemon is unreachable the empty response carries the header X-Dockhand-Env-Error: unreachable so a client can tell an unreachable host from one with no images",
             "content": {
               "application/json": {
                 "schema": {
@@ -17784,15 +18383,6 @@
         "summary": "Return the latest cached vulnerability scan for an image, resolving its tag to a SHA256 ID",
         "parameters": [
           {
-            "name": "env",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer"
-            },
-            "description": "ID of the environment the image belongs to (from GET /api/environments)"
-          },
-          {
             "name": "image",
             "in": "query",
             "required": true,
@@ -17813,7 +18403,7 @@
         ],
         "responses": {
           "200": {
-            "description": "found=false when no cached scan exists; otherwise result holds the stored scan",
+            "description": "found=false when no cached scan exists; otherwise result holds the stored scan. Takes an env query param (from GET /api/environments); with app auth enabled it is required (400 otherwise) and scopes the lookup to that environment (403 when the caller cannot access it)",
             "content": {
               "application/json": {
                 "schema": {
@@ -17846,10 +18436,7 @@
             }
           },
           "400": {
-            "description": "Image name is required"
-          },
-          "403": {
-            "description": "Permission denied"
+            "description": "Image name is required, or env is required when app auth is enabled"
           },
           "500": {
             "description": "Failed to get scan results"
@@ -18353,6 +18940,9 @@
               }
             }
           },
+          "401": {
+            "description": "Not authenticated"
+          },
           "404": {
             "description": "LICENSE.txt could not be found/read"
           }
@@ -18406,6 +18996,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Not authenticated"
           },
           "404": {
             "description": "PRIVACY.txt could not be found/read"
@@ -18481,7 +19074,7 @@
             "description": "Name and key are required, or activation was rejected (invalid key)"
           },
           "403": {
-            "description": "Permission denied (missing license:manage)"
+            "description": "Permission denied (admin only)"
           },
           "500": {
             "description": "Failed to activate the license"
@@ -18545,7 +19138,7 @@
             }
           },
           "403": {
-            "description": "Permission denied (missing license:manage)"
+            "description": "Permission denied (admin only)"
           },
           "500": {
             "description": "Failed to deactivate the license"
@@ -18613,7 +19206,7 @@
             "description": "Server-Sent Events stream (text/event-stream) emitting heartbeat and per-container log events"
           },
           "400": {
-            "description": "No containers specified"
+            "description": "No containers specified, or a container id is invalid"
           },
           "403": {
             "description": "Permission denied (requires the containers:logs permission)"
@@ -19457,7 +20050,7 @@
             }
           },
           "400": {
-            "description": "Missing or invalid fields — type/name/config required, type must be smtp or apprise, SMTP needs host/port/from_email/to_emails, Apprise needs at least one URL"
+            "description": "Missing or invalid fields - type/name/config required, type must be smtp or apprise, SMTP needs host/port/from_email/to_emails, Apprise needs at least one URL, or the SMTP host is cloud-metadata (169.254/16) or reserved"
           },
           "403": {
             "description": "Permission denied (requires the notifications:create permission)"
@@ -19765,7 +20358,7 @@
             }
           },
           "400": {
-            "description": "Invalid ID, or config validation failed (SMTP needs host/port/from_email/to_emails, Apprise needs at least one URL)"
+            "description": "Invalid ID, or config validation failed (SMTP needs host/port/from_email/to_emails, Apprise needs at least one URL, or the SMTP host is cloud-metadata (169.254/16) or reserved)"
           },
           "403": {
             "description": "Permission denied (requires the notifications:edit permission)"
@@ -20238,6 +20831,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Not authenticated"
           }
         },
         "security": [
@@ -22150,6 +22746,61 @@
         ]
       }
     },
+    "/api/prune/build-cache": {
+      "post": {
+        "operationId": "post_api_prune_build-cache",
+        "tags": [
+          "prune"
+        ],
+        "summary": "Prune the Docker build cache, streaming progress as a Server-Sent Events job",
+        "parameters": [
+          {
+            "name": "env",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Target environment id; scopes both the prune operation and the permission check (defaults to the local environment) (from GET /api/environments)"
+          },
+          {
+            "name": "all",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "When \"true\", prune all unused build cache; otherwise only dangling cache (the default, matching docker builder prune)"
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Age filter, e.g. \"336h\" or \"24h\" - prune only cache older than this (Go duration or timestamp)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events stream; the final `result` event contains { success, result } or { success:false, error }"
+          },
+          "403": {
+            "description": "Permission denied - requires the \"remove\" permission on images for the target environment"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Returns a text/event-stream. On completion a `result` event carries { success, result } on success or { success:false, error } on failure - the operation itself never returns a non-200 HTTP status once the permission check passes. Wraps Docker's POST /build/prune; the disk-keep parameter is reserved-space on API 1.48+ and keep-storage below."
+      }
+    },
     "/api/prune/containers": {
       "post": {
         "operationId": "post_api_prune_containers",
@@ -23034,6 +23685,486 @@
         "description": "Docker Hub is rejected (no catalog API). For 401/403/404 from the upstream registry the same status is proxied back to the caller."
       }
     },
+    "/api/registry/dhi/catalog": {
+      "get": {
+        "operationId": "get_api_registry_dhi_catalog",
+        "tags": [
+          "registry"
+        ],
+        "summary": "Browse the Docker Hardened Images catalog (hardened images on dhi.io)",
+        "parameters": [
+          {
+            "name": "registry",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "ID of a configured dhi.io registry (from GET /api/registries)"
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Free-text filter on the image name"
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Filter by a catalog category (e.g. \"Security\", \"Databases & storage\")"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Result offset for pagination (default 0)"
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Results to return (default 100, max 100)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "total": {
+                      "type": "integer"
+                    },
+                    "from": {
+                      "type": "integer"
+                    },
+                    "results": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "slug": {
+                            "type": "string"
+                          },
+                          "repo": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "description": {
+                            "type": "string"
+                          },
+                          "logoUrl": {
+                            "type": "string"
+                          },
+                          "pullCount": {
+                            "type": "string"
+                          },
+                          "rawPullCount": {
+                            "type": "integer"
+                          },
+                          "architectures": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "categories": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "tools": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "facets": {
+                            "type": "object",
+                            "properties": {
+                              "fips": {
+                                "type": "boolean"
+                              },
+                              "stig": {
+                                "type": "boolean"
+                              },
+                              "enterprise": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "fips",
+                              "stig",
+                              "enterprise"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "slug",
+                          "repo",
+                          "name",
+                          "description",
+                          "logoUrl",
+                          "pullCount",
+                          "rawPullCount",
+                          "architectures",
+                          "categories",
+                          "tools",
+                          "facets"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "total",
+                    "from",
+                    "results"
+                  ]
+                },
+                "example": {
+                  "total": 0,
+                  "from": 0,
+                  "results": [
+                    {
+                      "slug": "string",
+                      "repo": "string",
+                      "name": "string",
+                      "description": "string",
+                      "logoUrl": "string",
+                      "pullCount": "string",
+                      "rawPullCount": 0,
+                      "architectures": [
+                        "string"
+                      ],
+                      "categories": [
+                        "string"
+                      ],
+                      "tools": [
+                        "string"
+                      ],
+                      "facets": {
+                        "fips": true,
+                        "stig": true,
+                        "enterprise": true
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing registry parameter, or the registry is not a Docker Hardened Images (dhi.io) registry"
+          },
+          "403": {
+            "description": "Permission denied (requires registries:view)"
+          },
+          "404": {
+            "description": "Registry not found"
+          },
+          "502": {
+            "description": "The Docker Hub search API could not be reached or returned an error"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Lists hardened images from Docker Hub's public search API (anonymous - no registry credentials are used). The registry id must name a configured dhi.io registry; it only scopes the permission check."
+      }
+    },
+    "/api/registry/dhi/categories": {
+      "get": {
+        "operationId": "get_api_registry_dhi_categories",
+        "tags": [
+          "registry"
+        ],
+        "summary": "The Docker Hub catalog categories (for the Docker Hardened Images filter)",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "categories": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "slug": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "slug"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "categories"
+                  ]
+                },
+                "example": {
+                  "categories": [
+                    {
+                      "name": "string",
+                      "slug": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied (requires registries:view)"
+          },
+          "502": {
+            "description": "Docker Hub could not be reached"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Proxies Docker Hub's public category list (anonymous). Used to populate the DHI browser's category filter so it stays in sync with Docker's catalog."
+      }
+    },
+    "/api/registry/dhi/included": {
+      "get": {
+        "operationId": "get_api_registry_dhi_included",
+        "tags": [
+          "registry"
+        ],
+        "summary": "The supply-chain \"What's included\" summary for one Docker Hardened Image tag",
+        "parameters": [
+          {
+            "name": "registry",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "ID of a configured dhi.io registry"
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The dhi.io repo (bare name, e.g. `python`)"
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The image tag (e.g. `3.13`)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cves": {
+                      "type": "object",
+                      "properties": {
+                        "critical": {
+                          "type": "integer"
+                        },
+                        "high": {
+                          "type": "integer"
+                        },
+                        "medium": {
+                          "type": "integer"
+                        },
+                        "low": {
+                          "type": "integer"
+                        },
+                        "unknown": {
+                          "type": "integer"
+                        },
+                        "total": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "critical",
+                        "high",
+                        "medium",
+                        "low",
+                        "unknown",
+                        "total"
+                      ]
+                    },
+                    "vex": {
+                      "type": "object",
+                      "properties": {
+                        "affected": {
+                          "type": "integer"
+                        },
+                        "fixed": {
+                          "type": "integer"
+                        },
+                        "notAffected": {
+                          "type": "integer"
+                        },
+                        "underInvestigation": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "affected",
+                        "fixed",
+                        "notAffected",
+                        "underInvestigation"
+                      ]
+                    },
+                    "sbom": {
+                      "type": "object",
+                      "properties": {
+                        "cyclonedx": {
+                          "type": "boolean"
+                        },
+                        "spdx": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "cyclonedx",
+                        "spdx"
+                      ]
+                    },
+                    "slsaLevel": {
+                      "type": "integer"
+                    },
+                    "scans": {
+                      "type": "object",
+                      "properties": {
+                        "secrets": {
+                          "type": "boolean"
+                        },
+                        "virus": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "secrets",
+                        "virus"
+                      ]
+                    },
+                    "changelog": {
+                      "type": "boolean"
+                    },
+                    "sources": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "cves",
+                    "vex",
+                    "sbom",
+                    "slsaLevel",
+                    "scans",
+                    "changelog",
+                    "sources"
+                  ]
+                },
+                "example": {
+                  "cves": {
+                    "critical": 0,
+                    "high": 0,
+                    "medium": 0,
+                    "low": 0,
+                    "unknown": 0,
+                    "total": 0
+                  },
+                  "vex": {
+                    "affected": 0,
+                    "fixed": 0,
+                    "notAffected": 0,
+                    "underInvestigation": 0
+                  },
+                  "sbom": {
+                    "cyclonedx": true,
+                    "spdx": true
+                  },
+                  "slsaLevel": 0,
+                  "scans": {
+                    "secrets": true,
+                    "virus": true
+                  },
+                  "changelog": true,
+                  "sources": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing parameter, or the registry is not a Docker Hardened Images (dhi.io) registry"
+          },
+          "403": {
+            "description": "Permission denied (requires registries:view)"
+          },
+          "404": {
+            "description": "Registry not found, or the image/tag does not exist"
+          },
+          "502": {
+            "description": "dhi.io could not be reached"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Fetches the image's OCI referrers and in-toto attestation blobs from dhi.io using the registry's stored credentials (server-side only - the token never reaches the client), and returns the raw scanner CVE buckets by severity, a separate VEX status tally, and SBOM/SLSA/scan flags. Cached per platform digest."
+      }
+    },
     "/api/registry/image": {
       "delete": {
         "operationId": "delete_api_registry_image",
@@ -23209,7 +24340,7 @@
             }
           },
           "400": {
-            "description": "The term query parameter is missing"
+            "description": "The term query parameter is missing, or the registry is a Docker Hardened Images (dhi.io) registry, which is browsed through GET /api/registry/dhi/catalog"
           },
           "403": {
             "description": "Permission denied (requires registries:view)"
@@ -24228,7 +25359,7 @@
             "description": "Invalid schedule id, invalid/unsupported type, or system_cleanup (cannot be removed)"
           },
           "403": {
-            "description": "Permission denied (removing one container start/stop time while the other stays also needs containers start and stop)"
+            "description": "Permission denied (removing one container start/stop time while the other stays also needs containers start and stop; backup types need backups:manage in the config's environment, repo_* types in every environment that uses the destination)"
           },
           "404": {
             "description": "Schedule (or backup destination, for repo_* types) not found"
@@ -24308,7 +25439,7 @@
             "description": "Invalid schedule id/type, or the triggered task itself reported failure"
           },
           "403": {
-            "description": "Permission denied (container_start/container_stop also need containers start/stop)"
+            "description": "Permission denied (container_start/container_stop also need containers start/stop; backup types need backups:manage in the config's environment, repo_* types in every environment that uses the destination; system_cleanup and deploy_log_reconcile are for administrators only under Enterprise RBAC)"
           },
           "404": {
             "description": "Schedule, backup config, or backup destination not found (or backup feature disabled)"
@@ -24385,7 +25516,7 @@
             "description": "Invalid schedule id, unsupported type, or system_cleanup/deploy_log_reconcile (cannot be paused)"
           },
           "403": {
-            "description": "Permission denied (switching a container start/stop on also needs containers start and stop)"
+            "description": "Permission denied (switching a container start/stop on also needs containers start and stop; backup types need backups:manage in the config's environment, repo_* types in every environment that uses the destination)"
           },
           "404": {
             "description": "Schedule, backup config, or backup destination not found"
@@ -24818,6 +25949,9 @@
           "400": {
             "description": "hideSystemJobs is not a boolean"
           },
+          "401": {
+            "description": "Not authenticated"
+          },
           "500": {
             "description": "Unexpected error while saving the setting"
           }
@@ -24925,7 +26059,7 @@
             "description": "Invalid or unknown system schedule id"
           },
           "403": {
-            "description": "Permission denied (RBAC 'settings:edit' missing)"
+            "description": "Permission denied (RBAC 'settings:edit' missing; administrators only under Enterprise RBAC)"
           },
           "500": {
             "description": "Unexpected error while toggling the job"
@@ -25007,7 +26141,7 @@
         "tags": [
           "secret-providers"
         ],
-        "summary": "Create a secret provider (Vault, Infisical, Doppler, 1Password Connect)",
+        "summary": "Create a secret provider of any supported type",
         "parameters": [],
         "responses": {
           "201": {
@@ -25242,7 +26376,7 @@
             }
           },
           "400": {
-            "description": "Invalid ID, empty name, unknown type, config not an object, or the name already exists"
+            "description": "Invalid ID, empty name, unknown type, config not an object, the name already exists, or the server changed without its credentials typed again"
           },
           "403": {
             "description": "Permission denied (needs secrets:edit)"
@@ -25372,7 +26506,7 @@
         ],
         "responses": {
           "200": {
-            "description": "ok=true returns the key names found via the bulk selector and the resolved op:// refs; ok=false folds a provider error in (still 200) so a slow or auth-gated provider never breaks the editor",
+            "description": "ok=true returns the key names found via the bulk selector and the resolved op:// refs; for a provider that decrypts the stack's env file (SOPS), `stack`+`env` name a git stack and bulkKeys are the names its synced env file decrypts to (needs stacks:view there). ok=false folds a provider error in (still 200) so a slow or auth-gated provider never breaks the editor",
             "content": {
               "application/json": {
                 "schema": {
@@ -25418,7 +26552,7 @@
             "description": "Invalid ID or unknown provider type"
           },
           "403": {
-            "description": "Permission denied (needs secrets:view)"
+            "description": "Permission denied (needs secrets:view, and stacks:view for a stack probe)"
           },
           "404": {
             "description": "Secret provider not found"
@@ -25447,6 +26581,12 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "stack": {
+                    "type": "string"
+                  },
+                  "env": {
+                    "type": "integer"
                   }
                 }
               },
@@ -25990,7 +27130,7 @@
             "description": "Successful response"
           },
           "403": {
-            "description": "Permission denied (needs settings:edit)"
+            "description": "Permission denied (needs settings:edit; the scanner and backup helper keys - images, default scanner args, scanner network mode and DNS - and the system job keys - cleanup/retention/reconcile enabled, cron and retention values - need an administrator)"
           },
           "500": {
             "description": "Failed to save settings"
@@ -26050,6 +27190,15 @@
                   },
                   "defaultBackupImage": {
                     "type": "string"
+                  },
+                  "defaultBackupNetworkMode": {
+                    "type": "string"
+                  },
+                  "defaultBackupDns": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
                   },
                   "defaultComposeTemplate": {
                     "type": "string"
@@ -26171,6 +27320,9 @@
                   "showGitCommitHash": {
                     "type": "boolean"
                   },
+                  "reviewGitDeploys": {
+                    "type": "boolean"
+                  },
                   "showImageChangelogLinks": {
                     "type": "boolean"
                   },
@@ -26211,6 +27363,10 @@
                 "confirmDestructive": true,
                 "dateFormat": "string",
                 "defaultBackupImage": "string",
+                "defaultBackupNetworkMode": "string",
+                "defaultBackupDns": [
+                  "string"
+                ],
                 "defaultComposeTemplate": "string",
                 "defaultGrypeArgs": "string",
                 "defaultGrypeImage": "string",
@@ -26252,6 +27408,7 @@
                 "scheduleRetentionDays": 0,
                 "showExposedPorts": true,
                 "showGitCommitHash": true,
+                "reviewGitDeploys": true,
                 "showImageChangelogLinks": true,
                 "showStoppedContainers": true,
                 "showWhatsNew": true,
@@ -26989,7 +28146,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "description": "The local cache is shared by every environment, so under Enterprise RBAC only an administrator clears it; others clear the environments where they hold settings:edit."
       }
     },
     "/api/settings/semver": {
@@ -27324,7 +28482,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "description": "When the environment's Docker daemon cannot be reached the list is empty and the response carries the header X-Dockhand-Env-Error: unreachable, so a client can tell an unreachable host from one with no stacks."
       },
       "post": {
         "operationId": "post_api_stacks",
@@ -27351,7 +28510,7 @@
             "description": "Invalid request (e.g. missing name/compose, or secretProviderId wrong type)"
           },
           "403": {
-            "description": "Permission denied (needs stacks:create; binding a secret provider also needs secrets:view)"
+            "description": "Permission denied (needs stacks:create; binding a secret provider also needs secrets:view), or the environment is missing or out of scope (Enterprise non-admin)"
           },
           "500": {
             "description": "Failed to create or deploy the stack"
@@ -27516,6 +28675,9 @@
                   "properties": {
                     "success": {
                       "type": "boolean"
+                    },
+                    "warning": {
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -27529,10 +28691,10 @@
             }
           },
           "400": {
-            "description": "Compose down failed and force was not set"
+            "description": "Compose down failed and force was not set, or the stack holds Dockhand's own container"
           },
           "403": {
-            "description": "Permission denied, or access denied to this environment"
+            "description": "Permission denied, or access denied to this environment, or the environment is missing or out of scope (Enterprise non-admin)"
           },
           "404": {
             "description": "Compose file not found for this stack"
@@ -27586,7 +28748,7 @@
             "description": "Invalid conversion request or repository configuration"
           },
           "403": {
-            "description": "Caller lacks stacks:edit or required secrets:view permission, or access denied to this environment (enterprise)"
+            "description": "Caller lacks stacks:edit or required secrets:view permission, or access denied to this environment (enterprise), or the environment is missing or out of scope (Enterprise non-admin)"
           },
           "404": {
             "description": "Stack not found"
@@ -27865,7 +29027,46 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful response"
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "hash": {
+                      "type": "string"
+                    },
+                    "stackDir": {
+                      "type": "string"
+                    },
+                    "composePath": {
+                      "type": "string"
+                    },
+                    "envPath": {
+                      "type": "string"
+                    },
+                    "suggestedEnvPath": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "content",
+                    "hash"
+                  ]
+                },
+                "example": {
+                  "content": "string",
+                  "hash": "string",
+                  "stackDir": "string",
+                  "composePath": "string",
+                  "envPath": "string",
+                  "suggestedEnvPath": "string"
+                }
+              }
+            }
           },
           "400": {
             "description": "Invalid stack name"
@@ -27887,7 +29088,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "description": "`hash` identifies the compose file as read; send it back as `expectedHash` on PUT to refuse a write over a file changed since."
       },
       "put": {
         "operationId": "put_api_stacks_name_compose",
@@ -27917,13 +29119,38 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful response"
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "hash": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "success"
+                  ]
+                },
+                "example": {
+                  "success": true,
+                  "hash": "string"
+                }
+              }
+            }
           },
           "400": {
-            "description": "Invalid request (e.g. missing content, or secretProviderId wrong type)"
+            "description": "Invalid request (e.g. missing content, expectedHash or secretProviderId of the wrong type)"
           },
           "403": {
-            "description": "Permission denied (needs stacks:edit; binding a secret provider also needs secrets:view)"
+            "description": "Permission denied (needs stacks:edit; binding a secret provider also needs secrets:view), or the environment is missing or out of scope (Enterprise non-admin)"
+          },
+          "409": {
+            "description": "The compose file changed on disk since it was read (expectedHash does not match); the body carries the current `hash`"
           },
           "500": {
             "description": "Failed to save or deploy the compose file"
@@ -27937,7 +29164,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Every accepted PUT persists the compose content; with restart it also redeploys. Supports moving the compose/env to a new path and binding a secret provider.",
+        "description": "Every accepted PUT persists the compose content; with restart it also redeploys. Supports moving the compose/env to a new path and binding a secret provider. With `expectedHash` (the `hash` from GET) nothing is written and the answer is 409 when the compose file on disk no longer matches it; without it the file is written as before. The answer (or the job result with restart) carries the `hash` of the saved file.",
         "requestBody": {
           "required": true,
           "content": {
@@ -27946,6 +29173,9 @@
                 "type": "object",
                 "properties": {
                   "content": {
+                    "type": "string"
+                  },
+                  "expectedHash": {
                     "type": "string"
                   },
                   "composePath": {
@@ -27991,6 +29221,7 @@
               },
               "example": {
                 "content": "string",
+                "expectedHash": "string",
                 "composePath": "string",
                 "envPath": "string",
                 "oldComposePath": "string",
@@ -28140,7 +29371,7 @@
             "description": "Invalid stack name"
           },
           "403": {
-            "description": "Permission denied (requires stacks:start, or environment access denied on enterprise)"
+            "description": "Permission denied (requires stacks:start, or environment access denied on enterprise), or the environment is missing or out of scope (Enterprise non-admin)"
           }
         },
         "security": [
@@ -28598,7 +29829,7 @@
             "description": "Invalid stack name"
           },
           "403": {
-            "description": "Permission denied, or access denied to this environment"
+            "description": "Permission denied, or access denied to this environment, or the environment is missing or out of scope (Enterprise non-admin)"
           }
         },
         "security": [
@@ -28771,7 +30002,7 @@
             "description": "Invalid variables payload"
           },
           "403": {
-            "description": "Permission denied (needs stacks:edit)"
+            "description": "Permission denied (needs stacks:edit), or the environment is missing or out of scope (Enterprise non-admin)"
           },
           "500": {
             "description": "Failed to save env vars"
@@ -28876,8 +30107,17 @@
                     "content": {
                       "type": "string"
                     },
+                    "hash": {
+                      "type": "string"
+                    },
                     "noEnvFile": {
                       "type": "boolean"
+                    },
+                    "additionalName": {
+                      "type": "string"
+                    },
+                    "additionalContent": {
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -28885,7 +30125,8 @@
                   ]
                 },
                 "example": {
-                  "content": "FOO=bar\n# comment\nBAZ=qux\n"
+                  "content": "FOO=bar\n# comment\nBAZ=qux\n",
+                  "hash": "3f2a..."
                 }
               }
             }
@@ -28907,7 +30148,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "description": "For a git stack with an additional env file that is not SOPS-encrypted, `additionalName` and `additionalContent` carry that file as the deploy placed it in the stack directory; the deploy applies it after `content` and before the stack's overrides. `hash` identifies the .env as read; send it back as `expectedHash` on PUT to refuse a write over a file changed since."
       },
       "put": {
         "operationId": "put_api_stacks_name_env_raw",
@@ -28946,6 +30188,9 @@
                     "success": {
                       "type": "boolean"
                     },
+                    "hash": {
+                      "type": "string"
+                    },
                     "noEnvFile": {
                       "type": "boolean"
                     },
@@ -28958,16 +30203,20 @@
                   ]
                 },
                 "example": {
-                  "success": true
+                  "success": true,
+                  "hash": "9c1e..."
                 }
               }
             }
           },
           "400": {
-            "description": "Invalid body (content string required) or refusal to write a masked \"***\" placeholder"
+            "description": "Invalid body (content string required, expectedHash must be a string) or refusal to write a masked \"***\" placeholder"
           },
           "403": {
-            "description": "Permission denied (requires stacks:edit, or environment access denied on enterprise), or the env file path is a protected location"
+            "description": "Permission denied (requires stacks:edit, or environment access denied on enterprise), or the env file path is a protected location, or the environment is missing or out of scope (Enterprise non-admin)"
+          },
+          "409": {
+            "description": "The .env file changed on disk since it was read (expectedHash does not match); the body carries the current `hash`"
           },
           "500": {
             "description": "Failed to save environment file"
@@ -28981,6 +30230,7 @@
             "bearerAuth": []
           }
         ],
+        "description": "With `expectedHash` (the `hash` from GET) the write is refused with 409 when the .env on disk no longer matches it, so a change made outside Dockhand is not overwritten. Without it the file is written as before.",
         "requestBody": {
           "required": true,
           "content": {
@@ -28990,6 +30240,9 @@
                 "properties": {
                   "content": {
                     "type": "string"
+                  },
+                  "expectedHash": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -28997,7 +30250,8 @@
                 ]
               },
               "example": {
-                "content": "FOO=bar\nBAZ=qux\n"
+                "content": "FOO=bar\nBAZ=qux\n",
+                "expectedHash": "3f2a..."
               }
             }
           }
@@ -29459,7 +30713,7 @@
             "description": "oldDir and newComposePath are required, or the source directory does not exist"
           },
           "403": {
-            "description": "Permission denied (requires stacks:edit), a supplied path is not allowed, or oldDir is not the stack's current directory"
+            "description": "Permission denied (requires stacks:edit; administrators only under Enterprise RBAC), a supplied path is not allowed, or oldDir is not the stack's current directory, or the environment is missing or out of scope (Enterprise non-admin)"
           },
           "404": {
             "description": "No stack source row for this name and environment"
@@ -29552,7 +30806,7 @@
             "description": "Invalid stack name"
           },
           "403": {
-            "description": "Permission denied (requires stacks:restart, or environment access denied on enterprise)"
+            "description": "Permission denied (requires stacks:restart, or environment access denied on enterprise), or the environment is missing or out of scope (Enterprise non-admin)"
           }
         },
         "security": [
@@ -29618,7 +30872,7 @@
             "description": "Invalid stack name"
           },
           "403": {
-            "description": "Permission denied, or access denied to this environment"
+            "description": "Permission denied, or access denied to this environment, or the environment is missing or out of scope (Enterprise non-admin)"
           }
         },
         "security": [
@@ -29684,7 +30938,7 @@
             "description": "Invalid stack name"
           },
           "403": {
-            "description": "Permission denied, or access denied to this environment"
+            "description": "Permission denied, or access denied to this environment, or the environment is missing or out of scope (Enterprise non-admin)"
           }
         },
         "security": [
@@ -30101,7 +31355,7 @@
             "description": "No stacks provided, missing environmentId, or a stack is missing name/composePath"
           },
           "403": {
-            "description": "Permission denied (requires stacks:create)"
+            "description": "Permission denied (requires stacks:create; administrators only under Enterprise RBAC)"
           },
           "500": {
             "description": "Unexpected error while adopting stacks"
@@ -30475,7 +31729,7 @@
             }
           },
           "403": {
-            "description": "Permission denied (requires stacks:create)"
+            "description": "Permission denied (requires stacks:create, and an administrator under Enterprise RBAC)"
           },
           "500": {
             "description": "Unexpected error while scanning"
@@ -30873,7 +32127,7 @@
             "description": "The path exists but is not a directory"
           },
           "403": {
-            "description": "Permission denied, or the path is protected"
+            "description": "Permission denied (an administrator under Enterprise RBAC), or the path is protected"
           },
           "404": {
             "description": "Path not found"
@@ -30929,7 +32183,7 @@
             "description": "Path is missing, not absolute, or contains \"..\""
           },
           "403": {
-            "description": "Permission denied, or the path is protected"
+            "description": "Permission denied (an administrator under Enterprise RBAC), or the path is protected"
           },
           "409": {
             "description": "Path already exists"
@@ -31028,7 +32282,7 @@
             "description": "Path is missing, points to a directory, or the file exceeds 10MB"
           },
           "403": {
-            "description": "Permission denied, or the path is protected"
+            "description": "Permission denied (an administrator under Enterprise RBAC), or the path is protected"
           },
           "404": {
             "description": "File not found"
@@ -32325,7 +33579,7 @@
             "description": "Authentication required (auth is enabled and the caller is not authenticated)"
           },
           "403": {
-            "description": "Permission denied (missing users:remove)"
+            "description": "Permission denied (missing users:remove), or the user is an admin and the caller is not"
           },
           "404": {
             "description": "User not found"
@@ -33624,8 +34878,18 @@
         "tags": [
           "vulnerabilities"
         ],
-        "summary": "A filtered, sorted page of aggregated vulnerability findings for an environment",
-        "parameters": [],
+        "summary": "A filtered, sorted page of aggregated vulnerability findings for one or several environments",
+        "parameters": [
+          {
+            "name": "env",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "One environment id, or a comma-separated list to merge findings across environments"
+          }
+        ],
         "responses": {
           "200": {
             "description": "A page of findings plus the filtered total count; a permission failure returns the status from the access check",
@@ -33673,7 +34937,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Accepts limit, offset, q, severity, image, container, stack, sort and dir query params (parsed centrally). Returns an empty page when no environment resolves."
+        "description": "Accepts limit, offset, q, severity, image, container, stack, sort and dir query params (parsed centrally). `env` may be a single id or a comma-separated list; a list merges the findings across those environments, each finding carrying its envId/envName and an env-qualified key. Environments the caller may not access are dropped from a list rather than failing the request. Returns an empty page when no environment resolves."
       }
     },
     "/api/vulnerabilities/count": {
@@ -33683,10 +34947,29 @@
           "vulnerabilities"
         ],
         "summary": "Return the total finding count, severity summary, and distinct image/container/stack filter values for an environment",
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "groupBy",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Group the counts by \"container\", \"image\" or \"stack\""
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "One environment id, or a comma-separated list (without groupBy) to merge metadata across environments"
+          }
+        ],
         "responses": {
           "200": {
-            "description": "An empty metadata object is returned when no environment resolves; a permission failure returns the status from the access check",
+            "description": "Without groupBy: total, summary, and the filter values under options (an empty metadata object when no environment resolves). With groupBy: only groupBy and groups (empty when no environment resolves); a container group has id, name, image, an image group id, name, containers, a stack group name, images, each with critical, high, medium, low and total. A permission failure returns the status from the access check",
             "content": {
               "application/json": {
                 "schema": {
@@ -33699,32 +34982,40 @@
                       "type": "object",
                       "properties": {}
                     },
-                    "images": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
+                    "options": {
+                      "type": "object",
+                      "properties": {
+                        "images": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "containers": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "stacks": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
                       }
                     },
-                    "containers": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      }
+                    "groupBy": {
+                      "type": "string"
                     },
-                    "stacks": {
+                    "groups": {
                       "type": "array",
                       "items": {
-                        "type": "string"
+                        "type": "object",
+                        "properties": {}
                       }
                     }
-                  },
-                  "required": [
-                    "total",
-                    "summary",
-                    "images",
-                    "containers",
-                    "stacks"
-                  ]
+                  }
                 },
                 "example": {
                   "total": 12,
@@ -33734,18 +35025,23 @@
                     "medium": 5,
                     "low": 3
                   },
-                  "images": [
-                    "nginx:latest"
-                  ],
-                  "containers": [
-                    "web"
-                  ],
-                  "stacks": [
-                    "frontend"
-                  ]
+                  "options": {
+                    "images": [
+                      "nginx:latest"
+                    ],
+                    "containers": [
+                      "web"
+                    ],
+                    "stacks": [
+                      "frontend"
+                    ]
+                  }
                 }
               }
             }
+          },
+          "400": {
+            "description": "groupBy is not container, image or stack"
           }
         },
         "security": [
@@ -33755,7 +35051,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "description": "With groupBy (container, image or stack), returns {groupBy, groups} instead - each scanned container, image or stack with its critical/high/medium/low/total counts, most severe first. A clean one is listed with zeroes; one whose image was never scanned is not listed. A stack counts each image once. Without groupBy, `env` may be a comma-separated list to sum the counts and union the filter options across those environments (ones the caller cannot access are dropped)."
       }
     },
     "/api/vulnerabilities/export": {
@@ -33764,7 +35061,7 @@
         "tags": [
           "vulnerabilities"
         ],
-        "summary": "Export an environment's aggregated vulnerability findings as json or csv, matching the grid's filters and sort",
+        "summary": "Export one or several environments' aggregated vulnerability findings as json or csv, matching the grid's filters and sort",
         "parameters": [
           {
             "name": "format",
@@ -33774,6 +35071,15 @@
               "type": "string"
             },
             "description": "Output format — json (default) or csv"
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "One environment id, or a comma-separated list to merge the export across environments"
           }
         ],
         "responses": {
@@ -33788,7 +35094,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "description": "`env` may be a single id or a comma-separated list; a list merges the findings across those environments (each row carrying its environment) and the csv gains an Environment column. Environments the caller cannot access are dropped from a list."
       }
     },
     "/api/vulnerabilities/scan-all": {
@@ -33797,24 +35104,27 @@
         "tags": [
           "vulnerabilities"
         ],
-        "summary": "Scan every image in an environment for vulnerabilities, streaming per-image progress as Server-Sent Events",
+        "summary": "Scan every image across one or several environments for vulnerabilities, streaming per-image progress as Server-Sent Events",
         "parameters": [
           {
             "name": "env",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer"
+              "type": "string"
             },
-            "description": "ID of the environment whose images to scan (from GET /api/environments)"
+            "description": "One environment id, or a comma-separated list to scan every image across those environments"
           }
         ],
         "responses": {
           "200": {
             "description": "A Server-Sent Events stream of progress and per-image results, ending with a summary \"result\" event"
           },
+          "400": {
+            "description": "The env query value is malformed (not a non-negative integer, or comma-separated list of them), or lists more than 500 environments"
+          },
           "403": {
-            "description": "Permission denied, or (enterprise) no access to this environment"
+            "description": "Permission denied, or (enterprise) no access to any requested environment"
           }
         },
         "security": [
@@ -34078,7 +35388,7 @@
         "tags": [
           "metrics"
         ],
-        "summary": "Prometheus metrics endpoint (disabled and 404s unless EXPORT_METRICS=true; public if app auth is disabled or EXPORT_METRICS_PUBLIC=true, otherwise requires a session or bearer token)",
+        "summary": "Prometheus metrics endpoint (disabled and 404s unless EXPORT_METRICS=true; public if app auth is disabled or EXPORT_METRICS_PUBLIC=true, otherwise requires a session or bearer token; refused for an environment-scoped Enterprise user, who must not read the instance-wide snapshot)",
         "parameters": [],
         "responses": {
           "200": {
@@ -34086,6 +35396,9 @@
           },
           "401": {
             "description": "Not authenticated (session or bearer token required when app auth is enabled)"
+          },
+          "403": {
+            "description": "Caller is an environment-scoped Enterprise user (the snapshot spans every environment and cannot be filtered per-caller)"
           },
           "404": {
             "description": "Metrics export disabled (EXPORT_METRICS is not true)"

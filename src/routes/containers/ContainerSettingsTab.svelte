@@ -12,8 +12,9 @@
 	import { toast } from 'svelte-sonner';
 	import { parseMemory, parseNanoCpus, parsePositiveInt } from '$lib/utils/container-resources';
 	import { parseHostPort, validatePort, validateIp, formatHostPort, expandPortBindings } from '$lib/utils/port-parse';
+	import { primaryTakesStaticIp } from '$lib/utils/primary-network-core';
 	import * as Tooltip from '$lib/components/ui/tooltip';
-	import { currentEnvironment } from '$lib/stores/environment';
+	import { fallbackEnv } from '$lib/stores/environment-scope';
 	import { Badge } from '$lib/components/ui/badge';
 	import AutoUpdateSettings from './AutoUpdateSettings.svelte';
 	import ScheduledActionsSettings from './ScheduledActionsSettings.svelte';
@@ -88,6 +89,8 @@
 		mode: 'create' | 'edit';
 		/** Shows an "update available" note by the image field (edit mode only). */
 		hasImageUpdate?: boolean;
+		/** Re-pull the current image and recreate the container (edit mode only). */
+		onRepullImage?: () => void;
 		// Basic settings
 		name: string;
 		image: string;
@@ -109,6 +112,8 @@
 		// Networks
 		selectedNetworks: string[];
 		networkConfigs: Record<string, NetworkEndpointConfig>;
+		/** Whether the primary network takes a static address (set here, read by the modal for its payload). */
+		primaryStaticIp?: boolean;
 		macAddress: string;
 		// User/Group
 		containerUser: string;
@@ -179,6 +184,7 @@
 	let {
 		mode,
 		hasImageUpdate = false,
+		onRepullImage,
 		name = $bindable(),
 		image = $bindable(),
 		command = $bindable(),
@@ -194,6 +200,7 @@
 		labels = $bindable(),
 		selectedNetworks = $bindable(),
 		networkConfigs = $bindable(),
+		primaryStaticIp = $bindable(false),
 		macAddress = $bindable(),
 		containerUser = $bindable(),
 		privilegedMode = $bindable(),
@@ -235,6 +242,8 @@
 		containerId,
 		envId
 	}: Props = $props();
+	// The environment this container lives in: the caller's, else the current one.
+	const targetEnvId = $derived(envId ?? $fallbackEnv?.id ?? null);
 
 	// Fetch networks and containers from current environment
 	let availableNetworks = $state<DockerNetwork[]>([]);
@@ -258,12 +267,16 @@
 		tick().then(() => networkPickerTriggerRef?.focus());
 	}
 
+	// A list that answers after the picker moved on belongs to the previous environment.
 	async function fetchNetworks() {
+		const forEnv = targetEnvId;
 		try {
-			const envParam = $currentEnvironment ? `?env=${$currentEnvironment.id}` : '';
+			const envParam = forEnv ? `?env=${forEnv}` : '';
 			const response = await fetch(`/api/networks${envParam}`);
+			if (forEnv !== targetEnvId) return;
 			if (response.ok) {
 				availableNetworks = await response.json();
+				networksLoaded = true;
 			}
 		} catch (err) {
 			console.error('Failed to fetch networks:', err);
@@ -271,9 +284,11 @@
 	}
 
 	async function fetchContainers() {
+		const forEnv = targetEnvId;
 		try {
-			const envParam = $currentEnvironment ? `?env=${$currentEnvironment.id}` : '';
+			const envParam = forEnv ? `?env=${forEnv}` : '';
 			const response = await fetch(`/api/containers${envParam}`);
+			if (forEnv !== targetEnvId) return;
 			if (response.ok) {
 				const containers: any[] = await response.json();
 				availableContainers = containers
@@ -290,9 +305,12 @@
 		}
 	}
 
-	// Fetch both on mount so the dropdowns are ready when the user opens them
-	fetchNetworks();
-	fetchContainers();
+	// Fetch both up front, and again when the target environment changes (create picker)
+	$effect(() => {
+		if (targetEnvId === undefined) return;
+		fetchNetworks();
+		fetchContainers();
+	});
 
 	// Container network mode helpers
 	// `networkModeType` reduces the raw NetworkMode to a logical group for branching:
@@ -326,6 +344,25 @@
 	const primaryNetwork = $derived({
 		name: networkMode,
 		id: availableNetworks.find(n => n.name === networkMode)?.id ?? null
+	});
+
+	// A static address on the primary: only a user-defined network the daemon lists.
+	let networksLoaded = $state(false);
+	const primaryTakesIp = $derived(primaryTakesStaticIp(networkMode, networksLoaded ? availableNetworks.map((n) => n.name) : null));
+	$effect(() => { primaryStaticIp = primaryTakesIp; });
+	let primaryExpanded = $state(false);
+	// The primary shows addresses only; Docker's automatic aliases do not count as set.
+	function hasPrimaryAddress(networkName: string): boolean {
+		const cfg = networkConfigs[networkName];
+		return !!cfg && !!(cfg.ipv4Address || cfg.ipv6Address);
+	}
+	// Open it once per network that already has an address, then leave it to the user.
+	let primaryAutoExpandedFor = '';
+	$effect(() => {
+		if (primaryTakesIp && hasPrimaryAddress(networkMode) && primaryAutoExpandedFor !== networkMode) {
+			primaryAutoExpandedFor = networkMode;
+			primaryExpanded = true;
+		}
 	});
 
 	/** Attached networks other than the primary - what the "Additional networks" list shows. */
@@ -440,7 +477,7 @@
 	async function findFreePort(index: number) {
 		findingFreePort = true;
 		try {
-			const envParam = $currentEnvironment ? `?env=${$currentEnvironment.id}` : '';
+			const envParam = targetEnvId ? `?env=${targetEnvId}` : '';
 			const res = await fetch(`/api/containers${envParam}`);
 			if (!res.ok) return;
 
@@ -901,6 +938,17 @@
 								{m.containers_settings_update_available()}
 							</span>
 						{/if}
+						{#if onRepullImage}
+							<button
+								type="button"
+								class="ml-auto inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+								title={m.containers_settings_repull_image_hint()}
+								onclick={() => onRepullImage?.()}
+							>
+								<RotateCw class="w-3.5 h-3.5" />
+								{m.containers_settings_repull_image()}
+							</button>
+						{/if}
 					</div>
 					<Input
 						id="image"
@@ -1093,6 +1141,68 @@
 						</Command.Root>
 					</Popover.Content>
 				</Popover.Root>
+				{#if networkModeType === 'bridge' || (networkModeType === 'custom' && networksLoaded && !primaryTakesIp)}
+					<Tooltip.Provider delayDuration={200}>
+						<Tooltip.Root>
+							<Tooltip.Trigger class="w-full">
+								<div class="border rounded-md mt-2 flex w-full items-center gap-1.5 px-2.5 py-1.5 text-sm text-muted-foreground/60 cursor-not-allowed" aria-disabled="true">
+									<ChevronRight class="w-3.5 h-3.5" />
+									<Settings2 class="w-3.5 h-3.5" />
+									<span>{m.containers_settings_primary_static_ip()}</span>
+								</div>
+							</Tooltip.Trigger>
+							<Tooltip.Portal>
+								<Tooltip.Content class="text-xs">{m.containers_settings_primary_static_ip_needs_network()}</Tooltip.Content>
+							</Tooltip.Portal>
+						</Tooltip.Root>
+					</Tooltip.Provider>
+				{/if}
+				{#if primaryTakesIp}
+					<div class="border rounded-md mt-2">
+						<button
+							type="button"
+							onclick={() => { const open = !(primaryExpanded && networkConfigs[networkMode]); ensureNetworkConfig(networkMode); primaryExpanded = open; }}
+							class="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-sm hover:text-foreground transition-colors"
+						>
+							{#if primaryExpanded}
+								<ChevronDown class="w-3.5 h-3.5 text-muted-foreground" />
+							{:else}
+								<ChevronRight class="w-3.5 h-3.5 text-muted-foreground" />
+							{/if}
+							<Settings2 class="w-3.5 h-3.5 text-muted-foreground" />
+							<span>{m.containers_settings_primary_static_ip()}</span>
+							{#if hasPrimaryAddress(networkMode)}
+								<Badge variant="secondary" class="text-2xs">{m.containers_settings_configured()}</Badge>
+							{/if}
+						</button>
+						{#if primaryExpanded && networkConfigs[networkMode]}
+							<div class="px-2.5 pb-2.5 pt-1 border-t grid grid-cols-2 gap-2">
+								<div class="space-y-1">
+									<Label class="text-2xs font-medium text-muted-foreground">{m.containers_settings_ipv4_address()}</Label>
+									<Input
+										bind:value={networkConfigs[networkMode].ipv4Address}
+										placeholder={m.containers_settings_example_placeholder({ example: '172.28.0.100' })}
+										class="h-8 text-xs"
+									/>
+									{#if validateIpv4(networkConfigs[networkMode].ipv4Address)}
+										<p class="text-2xs text-destructive">{validateIpv4(networkConfigs[networkMode].ipv4Address)}</p>
+									{/if}
+								</div>
+								<div class="space-y-1">
+									<Label class="text-2xs font-medium text-muted-foreground">{m.containers_settings_ipv6_address()}</Label>
+									<Input
+										bind:value={networkConfigs[networkMode].ipv6Address}
+										placeholder={m.containers_settings_example_placeholder({ example: 'fd00::100' })}
+										class="h-8 text-xs"
+									/>
+									{#if validateIpv6(networkConfigs[networkMode].ipv6Address)}
+										<p class="text-2xs text-destructive">{validateIpv6(networkConfigs[networkMode].ipv6Address)}</p>
+									{/if}
+								</div>
+							</div>
+						{/if}
+					</div>
+				{/if}
 				{#if networkModeType === 'container'}
 					<Popover.Root bind:open={containerPickerOpen}>
 						<Popover.Trigger bind:ref={containerPickerTriggerRef}>
@@ -2133,6 +2243,7 @@
 			<h3 class="text-sm font-semibold text-foreground">{m.containers_settings_auto_update()}</h3>
 		</div>
 		<AutoUpdateSettings
+			envId={targetEnvId}
 			bind:enabled={autoUpdateEnabled}
 			bind:cronExpression={autoUpdateCronExpression}
 			bind:vulnerabilityCriteria={vulnerabilityCriteria}
