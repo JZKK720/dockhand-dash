@@ -1,10 +1,8 @@
 # Local stack for this machine (Windows + Docker Desktop).
 #
-# dockhand runs from the official upstream image (fnsys/dockhand:latest on
-# Docker Hub) -- no local build, so a Windows checkout's CRLF line endings can
-# never corrupt the container entrypoint. Update to future releases with:
-#   docker compose -f docker-compose.local.yaml pull
-#   docker compose -f docker-compose.local.yaml up -d
+# dockhand runs from the official upstream versioned image on Docker Hub.
+# Version tags let Dockhand detect the next release and offer a one-click update
+# from the UI without a local build.
 #
 # Postgres uses pgvector/pgvector:pg16 (a drop-in superset of postgres:16 that
 # also ships the `vector` extension) so the database is vector-ready.
@@ -34,9 +32,7 @@ services:
       start_period: 10s
 
   dockhand:
-    # Pin to the upstream published image (Docker Hub). Swap `latest` for a
-    # version tag, e.g. fnsys/dockhand:v1.0.57, to pin a specific release.
-    image: fnsys/dockhand:latest
+    image: fnsys/dockhand:v1.0.62
     container_name: dockhand
     restart: unless-stopped
     depends_on:

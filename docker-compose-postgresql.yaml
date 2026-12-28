@@ -9,7 +9,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
 
   dockhand:
-    image: fnsys/dockhand:latest
+    image: fnsys/dockhand:v1.0.62
     ports:
       - 3000:3000
     environment:

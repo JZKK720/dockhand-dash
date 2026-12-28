@@ -3,8 +3,8 @@
 #
 # Usage: scripts/local-stack-up.sh [--pull]
 #
-# --pull first refreshes the upstream image (fnsys/dockhand:latest) so a plain
-# invocation is fast and offline-friendly, while --pull picks up new releases.
+# --pull first fetches the version pinned in the compose file so a plain
+# invocation is fast and offline-friendly.
 
 set -euo pipefail
 
@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 COMPOSE_FILE="docker-compose.local.yaml"
 
 if [ "${1:-}" = "--pull" ]; then
-	echo "==> Pulling the latest upstream image"
+	echo "==> Pulling the pinned upstream image"
 	docker compose -f "$COMPOSE_FILE" pull
 fi
 

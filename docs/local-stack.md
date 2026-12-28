@@ -9,7 +9,7 @@ are a plain `docker pull`.
 
 | Service | Image | Source | Host port |
 | --- | --- | --- | --- |
-| dockhand (app) | `fnsys/dockhand:latest` | Docker Hub (upstream publish) | `4131` → container `3000` |
+| dockhand (app) | `fnsys/dockhand:v1.0.62` | Docker Hub (upstream publish) | `4131` → container `3000` |
 | database | `pgvector/pgvector:pg16` | Docker Hub (pgvector official) | `5432` |
 
 Both images are pulled from public registries. Nothing is built locally.
@@ -26,7 +26,7 @@ Both images are pulled from public registries. Nothing is built locally.
 # Start (uses the cached image; fast, offline-friendly)
 bash scripts/local-stack-up.sh
 
-# Start and first refresh to the newest upstream release
+# Pull the pinned image before starting
 bash scripts/local-stack-up.sh --pull
 
 # Stop (keeps data volumes)
@@ -40,7 +40,7 @@ Or drive compose directly:
 
 ```bash
 docker compose -f docker-compose.local.yaml up -d
-docker compose -f docker-compose.local.yaml pull   # future updates
+docker compose -f docker-compose.local.yaml pull
 docker compose -f docker-compose.local.yaml down
 ```
 
@@ -51,13 +51,18 @@ Once up:
 
 ## Updating
 
+The compose stack is pinned to the current upstream release. Dockhand compares
+that version with the upstream changelog and exposes one-click self-update in
+the UI when a newer version is available. The self-update flow preserves the
+image repository and moves the version tag forward.
+
+When a release is merged into this fork, update the `fnsys/dockhand:vX.Y.Z` tag
+in all three compose files and recreate the stack:
+
 ```bash
 docker compose -f docker-compose.local.yaml pull
 docker compose -f docker-compose.local.yaml up -d
 ```
-
-To pin a specific release instead of tracking `latest`, change the image tag in
-`docker-compose.local.yaml`, e.g. `fnsys/dockhand:v1.0.57`.
 
 ## About pgvector
 
